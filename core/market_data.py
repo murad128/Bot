@@ -138,12 +138,19 @@ class MarketDataService:
         inst = self.cfg.instrument(symbol)
         bs = self.broker_symbol(symbol) or symbol
         info = self.provider.symbol_info(bs) or {}
-        point = float(info.get("point") or inst.point)
+        point = float(info.get("point") or inst.point)               # live MT5 metadata first, config fallback
         digits = int(info.get("digits") if info.get("digits") is not None else inst.digits)
+        if info and (abs(point - inst.point) > 1e-12 or digits != inst.digits):
+            log.warning("%s (%s): broker point/digits %g/%d differ from the configured fallback %g/%d - "
+                        "using the broker values", symbol, bs, point, digits, inst.point, inst.digits)
+        if point > inst.pip_size + 1e-12:
+            log.warning("%s: broker point %g is larger than pip_size %g - spread limits in pips are not "
+                        "meaningful; set pip_size via INSTRUMENT_OVERRIDES", symbol, point, inst.pip_size)
         spec = SymbolSpec(symbol=symbol, broker_symbol=bs, point=point, digits=digits, pip_size=inst.pip_size,
                           max_spread_pips=inst.max_spread_pips, is_gold=inst.is_gold,
                           currencies=inst.currencies, commission_pips=inst.commission_pips,
-                          slippage_pips=inst.slippage_pips)
+                          slippage_pips=inst.slippage_pips, asset_class=inst.asset_class,
+                          exposure_currencies=inst.exposure_currencies)
         self._specs[symbol] = spec
         return spec
 

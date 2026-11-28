@@ -99,7 +99,11 @@ def resample(df: pd.DataFrame, tf: Timeframe, alignment: str = "ny_close") -> pd
         tmp.index = (df.index.tz_convert(_NY) + _NY_CLOSE_SHIFT).tz_localize(None)   # NY wall clock, shifted
         out = tmp.resample(tf.pandas_rule, label="left", closed="left").agg(agg)
         out = out.dropna(subset=["open", "high", "low", "close"])
-        idx = (out.index - _NY_CLOSE_SHIFT).tz_localize(_NY, ambiguous="NaT", nonexistent="shift_forward")
+        # The repeated NY fall-back hour (Sunday 01:00-02:00) is ambiguous. FX is closed then, so no bin
+        # carries that label; for 24/7 crypto the bin holds real bars and is labelled with the FIRST
+        # (daylight-time) occurrence, i.e. its true open, instead of being dropped.
+        first = np.ones(len(out), dtype=bool)
+        idx = (out.index - _NY_CLOSE_SHIFT).tz_localize(_NY, ambiguous=first, nonexistent="shift_forward")
         out.index = idx.tz_convert("UTC").as_unit(df.index.unit)
         out.index.name = df.index.name
         return out[out.index.notna()]
@@ -136,16 +140,16 @@ def download_mt5(market_data, symbol: str, tf: Timeframe, start: datetime, end: 
 
 def synthetic_ohlc(n: int = 20000, tf: Timeframe = Timeframe.M5, start_price: float = 2000.0,
                    vol: float = 0.0006, seed: int = 7, start: str = "2024-01-01",
-                   spread_price: float = 0.25, drift_scale: float = 1.0) -> pd.DataFrame:
+                   spread_price: float = 0.25, drift_scale: float = 1.0, weekends: bool = False) -> pd.DataFrame:
     """
     SYNTHETIC random data with trending regimes - for unit tests and pipeline
     smoke tests ONLY. Results on this data say nothing about real performance.
-    Weekend bars are excluded. drift_scale=0 gives a driftless random walk
+    Weekend bars are excluded unless weekends=True (24/7 crypto-like data). drift_scale=0 gives a driftless random walk
     (used to check the backtester for look-ahead bias: no edge should appear).
     """
     rng = np.random.default_rng(seed)
     idx = pd.date_range(start, periods=int(n * 1.45), freq=tf.pandas_rule, tz="UTC")
-    idx = idx[idx.day_of_week < 5][:n]
+    idx = (idx if weekends else idx[idx.day_of_week < 5])[:n]
     drift = np.zeros(n)
     i = 0
     while i < n:

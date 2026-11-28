@@ -103,7 +103,12 @@ class RiskManager:
                      consecutive_losses: int, last_signal_time: Optional[datetime]) -> List[str]:
         """
         todays_signals / active_signals: dicts with at least 'symbol' and 'currencies'.
+        `currencies` here are EXPOSURE currencies (InstrumentConfig.exposure_currencies).
         Returns a list of rejection reasons (empty = allowed).
+
+        There is deliberately no cap on the total number of active signals (and none per asset class):
+        duplicates are prevented by the one-active-signal-per-symbol rule, concentration by the
+        per-currency exposure limit.
         """
         cfg = self.cfg
         out: List[str] = []
@@ -113,8 +118,6 @@ class RiskManager:
             out.append(f"Daily limit for {symbol} reached")
         if consecutive_losses >= cfg.max_consecutive_losses:
             out.append(f"{consecutive_losses} consecutive losses - new signals paused until next trading day")
-        if len(active_signals) >= cfg.max_active_signals:
-            out.append(f"Maximum active signals reached ({cfg.max_active_signals})")
         if any(s["symbol"] == symbol for s in active_signals):
             out.append(f"An active signal already exists on {symbol}")
         exposure: Dict[str, int] = {}

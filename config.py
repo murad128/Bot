@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from core.sessions import CRYPTO_BASES, is_crypto_symbol  # noqa: F401  (pure; no config import there)
+
 # FXBOT_NO_DOTENV=1 skips the .env file (set by tests/conftest.py so the test
 # suite never picks up real Telegram / MT5 credentials).
 if os.getenv("FXBOT_NO_DOTENV") != "1":
@@ -77,6 +79,20 @@ class InstrumentConfig:
     enabled: bool = True
     priority: int = 1           # lower = scanned first
     broker_symbol: Optional[str] = None  # override e.g. "XAUUSD+" on Vantage
+    asset_class: str = ""       # fx | metal | crypto ("" = derived from the symbol)
+
+    def __post_init__(self):
+        if not self.asset_class:
+            self.asset_class = asset_class_of(self.symbol, self.is_gold)
+
+    @property
+    def is_crypto(self) -> bool:
+        return self.asset_class == "crypto"
+
+    @property
+    def trades_24_7(self) -> bool:
+        """Crypto trades every day, weekends included; FX and metals follow the FX week."""
+        return self.is_crypto
 
     @property
     def base(self) -> str:
@@ -88,10 +104,33 @@ class InstrumentConfig:
 
     @property
     def currencies(self) -> List[str]:
-        """Currencies whose news can move this instrument."""
+        """Currencies whose news can move this instrument (news blackout and news alerts)."""
         if self.is_gold or self.base in ("XAU", "XAG"):
             return ["USD"]
+        if self.is_crypto:
+            return [self.quote]          # no calendar covers coins; USD macro events still move them
         return [self.base, self.quote]
+
+    @property
+    def exposure_currencies(self) -> List[str]:
+        """Currencies counted by the per-currency exposure limit (MAX_ACTIVE_PER_CURRENCY).
+
+        FX and gold: the same as `currencies`. Crypto: the coin only. Counting the USD quote of every
+        coin would make the exposure limit a de-facto cap on the number of active crypto signals (and
+        would let two coins block EURUSD), which is exactly the count restriction that was removed.
+        """
+        if self.is_crypto:
+            return [self.base]
+        return self.currencies
+
+
+def asset_class_of(symbol: str, is_gold: bool = False) -> str:
+    s = symbol.upper()
+    if is_gold or s[:3] in ("XAU", "XAG"):
+        return "metal"
+    if is_crypto_symbol(s):
+        return "crypto"
+    return "fx"
 
 
 DEFAULT_INSTRUMENTS: Dict[str, InstrumentConfig] = {
@@ -105,7 +144,24 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentConfig] = {
     "NZDUSD": InstrumentConfig("NZDUSD", 0.00001, 5, 0.0001, 2.5, 0.7, 0.2),
     "USDCAD": InstrumentConfig("USDCAD", 0.00001, 5, 0.0001, 2.5, 0.7, 0.2),
     "USDCHF": InstrumentConfig("USDCHF", 0.00001, 5, 0.0001, 2.5, 0.7, 0.2),
+    # Crypto CFDs (24/7). point/digits = Vantage MT5 symbol metadata (BTC/ETH/SOL/LTC: 2 digits, point
+    # 0.01; XRP: 4 digits, point 0.0001). Live point/digits from MT5 take precedence; these are the
+    # fallbacks. A "pip" is a price unit chosen per coin (BTC 1.0, ETH 0.1, SOL/LTC 0.01 = 1 point,
+    # XRP 0.0001 = 1 point) and is used for the spread limit and backtest costs. Spread limits and
+    # costs are STARTING VALUES - check them with `main.py check` and override with INSTRUMENT_OVERRIDES.
+    "BTCUSD": InstrumentConfig("BTCUSD", 0.01, 2, 1.0, max_spread_pips=60.0, commission_pips=0.0,
+                               slippage_pips=5.0, priority=2, asset_class="crypto"),
+    "ETHUSD": InstrumentConfig("ETHUSD", 0.01, 2, 0.1, max_spread_pips=40.0, commission_pips=0.0,
+                               slippage_pips=3.0, priority=2, asset_class="crypto"),
+    "SOLUSD": InstrumentConfig("SOLUSD", 0.01, 2, 0.01, max_spread_pips=40.0, commission_pips=0.0,
+                               slippage_pips=3.0, priority=2, asset_class="crypto"),
+    "XRPUSD": InstrumentConfig("XRPUSD", 0.0001, 4, 0.0001, max_spread_pips=40.0, commission_pips=0.0,
+                               slippage_pips=3.0, priority=2, asset_class="crypto"),
+    "LTCUSD": InstrumentConfig("LTCUSD", 0.01, 2, 0.01, max_spread_pips=40.0, commission_pips=0.0,
+                               slippage_pips=3.0, priority=2, asset_class="crypto"),
 }
+FX_METAL_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF")
+CRYPTO_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD")
 
 
 def generic_instrument(symbol: str) -> InstrumentConfig:
@@ -215,7 +271,8 @@ class RiskConfig:
     max_signals_per_day: int = _env_int("MAX_SIGNALS_PER_DAY", 6)
     max_signals_per_symbol_per_day: int = _env_int("MAX_SIGNALS_PER_SYMBOL_PER_DAY", 2)
     max_consecutive_losses: int = _env_int("MAX_CONSECUTIVE_LOSSES", 3)
-    max_active_signals: int = _env_int("MAX_ACTIVE_SIGNALS", 4)
+    # No global or per-asset-class cap on the number of active signals: one active signal per symbol
+    # (always enforced) plus the per-currency exposure limit below. MAX_ACTIVE_SIGNALS is ignored.
     max_active_per_currency: int = _env_int("MAX_ACTIVE_PER_CURRENCY", 2)
     symbol_cooldown_minutes: int = _env_int("SYMBOL_COOLDOWN_MINUTES", 90)
     max_holding_hours: float = _env_float("MAX_HOLDING_HOURS", 24.0)
@@ -253,6 +310,9 @@ class AnalysisConfig:
         "ALLOWED_SESSIONS", ["London", "New York"]))
     gold_allowed_sessions: List[str] = field(default_factory=lambda: _env_list(
         "GOLD_ALLOWED_SESSIONS", ["London", "New York"]))
+    # Crypto trades 24/7: empty = every hour of every day, weekends included. The FX weekly-open /
+    # weekly-close buffers above do not apply to 24/7 instruments.
+    crypto_allowed_sessions: List[str] = field(default_factory=lambda: _env_list("CRYPTO_ALLOWED_SESSIONS", []))
 
 
 @dataclass
@@ -262,6 +322,8 @@ class RuntimeConfig:
     daily_report_utc: str = _env("DAILY_REPORT_UTC", "21:15") or "21:15"
     backup_dir: str = _env("BACKUP_DIR", str(BASE_DIR / "data" / "backups")) or ""
     backup_keep: int = _env_int("BACKUP_KEEP", 14)
+    # after a FAILED daily backup, retry at the next daily-task check this many minutes later (0 = every check)
+    backup_retry_minutes: int = _env_int("BACKUP_RETRY_MINUTES", 15)
     stale_tick_seconds: int = _env_int("STALE_TICK_SECONDS", 180)
     error_alert_cooldown_min: int = _env_int("ERROR_ALERT_COOLDOWN_MIN", 30)
     # learning-data capture (record only; never influences signals). false = record nothing

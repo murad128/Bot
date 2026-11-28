@@ -36,7 +36,7 @@ from core.price_action import (candle_patterns, detect_breakout_retest, detect_f
                                list_swings, nearest_level, support_resistance)
 from core.risk_management import PlanRequest, RiskManager
 from core.sessions import (is_session_allowed, minutes_since_week_open, minutes_to_week_close,
-                           primary_session, session_label)
+                           primary_session_for, session_label_for)
 from core.smc_analysis import SMCAnalyzer, SMCSnapshot
 from core.technical_analysis import compute_indicators
 
@@ -143,7 +143,10 @@ class SignalEngine:
                 res.rejections.append(f"Insufficient {tf.value} history ({0 if df is None else len(df)} bars)")
         if res.rejections:
             return res
-        allowed = cfg.analysis.gold_allowed_sessions if spec.is_gold else cfg.analysis.allowed_sessions
+        if spec.trades_24_7:
+            allowed = cfg.analysis.crypto_allowed_sessions          # empty = 24/7, weekends included
+        else:
+            allowed = cfg.analysis.gold_allowed_sessions if spec.is_gold else cfg.analysis.allowed_sessions
         if not is_session_allowed(ctx.now, allowed):
             res.rejections.append(f"Outside allowed sessions ({', '.join(allowed)})")
             return res
@@ -153,10 +156,11 @@ class SignalEngine:
             res.rejections.append(f"Spread {spread_pips:.1f} pips > max {spec.max_spread_pips}")
             return res
         a = cfg.analysis
-        if minutes_since_week_open(ctx.now) < a.week_open_buffer_min:
+        # FX weekly-open/close buffers protect against the weekend gap; a 24/7 market has none
+        if not spec.trades_24_7 and minutes_since_week_open(ctx.now) < a.week_open_buffer_min:
             res.rejections.append(f"Weekly open buffer ({a.week_open_buffer_min} min): gaps and wide spreads")
             return res
-        if minutes_to_week_close(ctx.now) < a.week_close_buffer_min:
+        if not spec.trades_24_7 and minutes_to_week_close(ctx.now) < a.week_close_buffer_min:
             res.rejections.append(f"Too close to the weekly close ({a.week_close_buffer_min} min): weekend gap risk")
             return res
         m5_spreads = ctx.frames[Timeframe.M5]["spread_price"].tail(288) if "spread_price" in ctx.frames[Timeframe.M5] else None
@@ -461,11 +465,11 @@ class SignalEngine:
             symbol=ctx.symbol, direction=direction, setup_type=setup, created_at=ctx.now,
             entry_timeframe="M15", confirm_timeframe="H1",
             trend_label=f"{strength}{'Bullish' if bull else 'Bearish'}",
-            session=session_label(ctx.now), score=score, grade=grade, plan=plan, components=comps,
+            session=session_label_for(ctx.now, spec.trades_24_7), score=score, grade=grade, plan=plan, components=comps,
             reasons=reasons, warnings=warnings, atr=atr15, spread=spread,
             context={
                 "bias": round(bias, 3), "t_d1": round(t_d1, 3), "t_h4": round(t_h4, 3), "t_h1": round(t_h1, 3),
-                "session_bucket": primary_session(ctx.now), "rsi_m15": round(rsi15, 1), "adx_h1": round(adx_h1, 1),
+                "session_bucket": primary_session_for(ctx.now, spec.trades_24_7), "rsi_m15": round(rsi15, 1), "adx_h1": round(adx_h1, 1),
                 "atr_pct": pct, "spread_pips": round(spread_pips, 2), "zone": smc15.zone,
                 "fund_conflict": fa.conflict, "fund_data": fa.data_available,
                 "components": {x.name: round(x.score, 3) for x in comps},

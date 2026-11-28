@@ -171,8 +171,9 @@ def _weekday(t: np.ndarray) -> np.ndarray:
     return ((t // DAY) + 3) % 7                    # 1970-01-01 was a Thursday; Monday = 0
 
 
-def classify_gaps(times: np.ndarray, step: int) -> List[Gap]:
-    """Gaps between consecutive bars (server epoch seconds, ascending) longer than one bar."""
+def classify_gaps(times: np.ndarray, step: int, always_open: bool = False) -> List[Gap]:
+    """Gaps between consecutive bars (server epoch seconds, ascending) longer than one bar.
+    always_open (crypto, 24/7): there is no weekend or daily break, so every gap is 'unexpected'."""
     if len(times) < 2:
         return []
     t = np.asarray(times, dtype=np.int64)
@@ -185,7 +186,9 @@ def classify_gaps(times: np.ndarray, step: int) -> List[Gap]:
         missing = b - a
         wa, wb = int(_weekday(np.array([a]))[0]), int(_weekday(np.array([b]))[0])
         ha, hb = (a % DAY) // 3600, (b % DAY) // 3600
-        if wa in (4, 5, 6) and wb in (0, 6) and missing <= 3 * DAY:
+        if always_open:
+            kind = "unexpected"
+        elif wa in (4, 5, 6) and wb in (0, 6) and missing <= 3 * DAY:
             kind = "weekend"
         elif missing <= 75 * 60 and (ha >= 22 or hb <= 2):
             kind = "daily_break"
@@ -288,9 +291,11 @@ def probe_one(mt5, broker_symbol: str, symbol: str, tf_name: str, limits: Limits
             if res.last is None:
                 res.last = int(times[-1])
             res.first = int(times[0])
-            all_gaps.extend(classify_gaps(times, step))
+            from core.sessions import is_crypto_symbol
+            always = is_crypto_symbol(symbol)              # 24/7: weekend gaps are data gaps
+            all_gaps.extend(classify_gaps(times, step, always))
             if newer_first is not None:           # gap across the chunk boundary
-                all_gaps.extend(classify_gaps(np.array([times[-1], newer_first]), step))
+                all_gaps.extend(classify_gaps(np.array([times[-1], newer_first]), step, always))
             newer_first = int(times[0])
             if progress:
                 progress({"symbol": symbol, "timeframe": tf_name, "added": int(len(times)), "total": res.bars,

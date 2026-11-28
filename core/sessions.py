@@ -77,6 +77,36 @@ def is_fx_market_open(now: datetime) -> bool:
     return True
 
 
+# Coins traded 24/7 (crypto CFDs). Pure data, also used by offline tools that must not import config.
+CRYPTO_BASES = ("BTC", "ETH", "SOL", "XRP", "LTC")
+
+
+def is_crypto_symbol(symbol: str) -> bool:
+    return symbol.upper()[:3] in CRYPTO_BASES
+
+
+def is_market_open(now: datetime, trades_24_7: bool = False) -> bool:
+    """Crypto (24/7) is always open; FX and metals follow the FX week."""
+    return True if trades_24_7 else is_fx_market_open(now)
+
+
+WEEKEND = "Weekend"
+
+
+def session_label_for(now: datetime, trades_24_7: bool = False) -> str:
+    """session_label, except that a 24/7 instrument outside the FX week is labelled 'Weekend'."""
+    if trades_24_7 and not is_fx_market_open(now):
+        return WEEKEND
+    return session_label(now)
+
+
+def primary_session_for(now: datetime, trades_24_7: bool = False) -> str:
+    """primary_session, with a 'Weekend' statistics bucket for 24/7 instruments outside the FX week."""
+    if trades_24_7 and not is_fx_market_open(now):
+        return WEEKEND
+    return primary_session(now)
+
+
 def is_session_allowed(now: datetime, allowed: List[str]) -> bool:
     if not allowed:
         return True

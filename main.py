@@ -117,7 +117,7 @@ def cmd_check(cfg, args):
                 t = md.get_tick(s)
                 df = md.get_candles(s, Timeframe.M5, 50)
                 spec = md.spec(s)
-                sp = f"{spec.to_pips(t.spread):.1f} pips" if t else "n/a"
+                sp = f"{spec.to_pips(t.spread):.1f} pips (limit {spec.max_spread_pips:g})" if t else "n/a"
                 last = df.index[-1] if df is not None and len(df) else "n/a"
                 print(f"  ok {s} -> {bs}: last M5 bar {last}, spread {sp}, digits {spec.digits}")
             prov.shutdown()
@@ -221,7 +221,8 @@ def _load_backtest_inputs(cfg, args):
     inst = cfg.instrument(sym)
     df = load_csv(args.data, server_utc_offset=args.server_offset, point=inst.point)
     spec = SymbolSpec(sym, sym, inst.point, inst.digits, inst.pip_size, inst.max_spread_pips, inst.is_gold,
-                      inst.currencies, inst.commission_pips, inst.slippage_pips)
+                      inst.currencies, inst.commission_pips, inst.slippage_pips, inst.asset_class,
+                      inst.exposure_currencies)
     cal = None
     if args.calendar:
         cal = EconomicCalendar(CSVCalendar(args.calendar), max_staleness_hours=1e9)

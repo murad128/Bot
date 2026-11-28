@@ -97,8 +97,9 @@ class DiagnosticReport:
 # ---------------------------------------------------------------------------
 # data quality
 # ---------------------------------------------------------------------------
-def classify_gaps(df: pd.DataFrame, tf: Timeframe) -> Dict[str, list]:
-    """Gaps larger than one bar: weekend, daily break (~1h around the NY close), other."""
+def classify_gaps(df: pd.DataFrame, tf: Timeframe, trades_24_7: bool = False) -> Dict[str, list]:
+    """Gaps larger than one bar: weekend, daily break (~1h around the NY close), other.
+    trades_24_7 (crypto): no weekend and no daily break exist, so every gap is 'other'."""
     out = {"weekend": [], "daily_break": [], "other": []}
     if len(df) < 2:
         return out
@@ -110,7 +111,9 @@ def classify_gaps(df: pd.DataFrame, tf: Timeframe) -> Dict[str, list]:
             continue
         missing = gap - step
         start, end = prev + step, nxt
-        if start.day_of_week >= 4 and end.day_of_week in (6, 0) and missing >= pd.Timedelta(hours=40):
+        if trades_24_7:
+            out["other"].append((start, end))
+        elif start.day_of_week >= 4 and end.day_of_week in (6, 0) and missing >= pd.Timedelta(hours=40):
             out["weekend"].append((start, end))
         elif missing <= pd.Timedelta(minutes=75) and start.hour in (20, 21, 22, 23):
             out["daily_break"].append((start, end))
@@ -122,7 +125,7 @@ def classify_gaps(df: pd.DataFrame, tf: Timeframe) -> Dict[str, list]:
 
 
 def expected_missing_bars(last_close: datetime, now: datetime, tf: Timeframe,
-                          grace: timedelta = timedelta(minutes=5)) -> int:
+                          grace: timedelta = timedelta(minutes=5), trades_24_7: bool = False) -> int:
     """
     Number of bars that should have closed after `last_close` (and before
     now - grace) but are not in the data.
@@ -152,18 +155,19 @@ def expected_missing_bars(last_close: datetime, now: datetime, tf: Timeframe,
             break
         last_minute = t - timedelta(minutes=1)
         in_break = last_minute.astimezone(ny).hour == 17   # 17:00-17:59 New York: daily break / rollover
-        if is_fx_market_open(last_minute) and not in_break:
+        if trades_24_7 or (is_fx_market_open(last_minute) and not in_break):
             missing += 1
     return missing
 
 
-def is_history_stale(last_close: datetime, now: datetime, tf: Timeframe, tolerance: int = 1) -> bool:
+def is_history_stale(last_close: datetime, now: datetime, tf: Timeframe, tolerance: int = 1,
+                     trades_24_7: bool = False) -> bool:
     """
     True if MORE than `tolerance` expected bars are missing (default: one late
     bar is tolerated, two or more missing bars are flagged - the same policy as
     the original `lag > 2 bars + 5 min` rule, but weekend-correct).
     """
-    return expected_missing_bars(last_close, now, tf) > tolerance
+    return expected_missing_bars(last_close, now, tf, trades_24_7=trades_24_7) > tolerance
 
 
 def consistency(base: pd.DataFrame, broker: pd.DataFrame, tf: Timeframe, alignment: str, point: float) -> Optional[float]:

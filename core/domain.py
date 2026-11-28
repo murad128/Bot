@@ -102,6 +102,16 @@ class SymbolSpec:
     currencies: List[str] = field(default_factory=list)
     commission_pips: float = 0.0
     slippage_pips: float = 0.0
+    asset_class: str = "fx"             # fx | metal | crypto
+    exposure_currencies: Optional[List[str]] = None   # None = same as `currencies`
+
+    @property
+    def is_crypto(self) -> bool:
+        return self.asset_class == "crypto"
+
+    @property
+    def trades_24_7(self) -> bool:
+        return self.is_crypto
 
     def round_price(self, price: float) -> float:
         return round(price, self.digits)

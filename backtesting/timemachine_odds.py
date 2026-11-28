@@ -16,6 +16,12 @@ counted as "ambiguous". The horizon is clock time from the entry (the bot expire
 
 Break-even: a target k R away needs a win share TP / (TP + SL) of 1 / (1 + k). Simulated odds are a model
 built from past bars, not a prediction.
+
+24/7 instruments (crypto, `always_open=True`): weekends are real trading time. History replay uses weekend
+days too, and the simulation steps through weekends, drawing each weekend step only from WEEKEND bars of the
+lookback (and weekday steps from weekday bars), because weekend crypto trading is thinner. A bar missing from
+the data is NEVER filled or interpolated: the replay day / simulation step is skipped and counted as missing
+data (for FX a missing weekend bar is the closed market; for crypto it is a data gap).
 """
 from __future__ import annotations
 
@@ -27,7 +33,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from core.sessions import is_fx_market_open
+from core.sessions import is_fx_market_open, is_crypto_symbol  # noqa: F401  (is_crypto_symbol re-exported)
 
 BAR = pd.Timedelta(minutes=5)
 SLOTS = 288                                    # 5-minute slots in a day
@@ -93,6 +99,23 @@ class Touch:
     bars: int = 0
     exit_time: Optional[str] = None
     complete: bool = True          # False when the data ended before the horizon
+    missing_bars: int = 0          # 24/7 only: M5 slots inside the walked window with no bar (never filled)
+
+
+def _fx_weekend(t: pd.Timestamp) -> bool:
+    """True while the FX market is closed (Friday 17:00 to Sunday 17:00 New York): crypto's thin weekend."""
+    return not is_fx_market_open(t.to_pydatetime())
+
+
+def missing_slots(bars: pd.DataFrame, start: int, end_time: pd.Timestamp) -> int:
+    """M5 slots between bar `start` and the horizon end with no bar, for a 24/7 market."""
+    if start >= len(bars):
+        return 0
+    seg = bars.index[start:]
+    seg = seg[seg + BAR <= end_time]
+    last = min(end_time, bars.index[-1] + BAR)
+    expected = int((last - bars.index[start]) // BAR)
+    return max(0, expected - len(seg))
 
 
 def first_touch(bars: pd.DataFrame, start: int, direction: str, stop: float, target: float, end_time: pd.Timestamp,
@@ -122,13 +145,18 @@ def first_touch(bars: pd.DataFrame, start: int, direction: str, stop: float, tar
 
 
 # ---------------------------------------------------------------------------- A. actual path
-def actual_path(bars: pd.DataFrame, sig: Dict, horizon: timedelta, target_key: str = "tp1") -> Touch:
+def actual_path(bars: pd.DataFrame, sig: Dict, horizon: timedelta, target_key: str = "tp1",
+                always_open: bool = False) -> Touch:
     i = entry_index(bars, sig["created_at"])
     if i is None:
         return Touch("no_data", complete=False)
     end = bars.index[i] + BAR + pd.Timedelta(horizon)
-    return first_touch(bars, i + 1, sig["direction"], sig["stop_loss"], sig[target_key], end,
-                       float(sig.get("spread") or 0.0))
+    t = first_touch(bars, i + 1, sig["direction"], sig["stop_loss"], sig[target_key], end,
+                    float(sig.get("spread") or 0.0))
+    if always_open and t.result != "no_data":
+        stop_at = pd.Timestamp(t.exit_time) if t.exit_time else end
+        t.missing_bars = missing_slots(bars, i + 1, stop_at)
+    return t
 
 
 # ---------------------------------------------------------------------------- B. history replay
@@ -141,6 +169,7 @@ class Counts:
     skipped: Dict[str, int] = field(default_factory=dict)
     first_day: Optional[str] = None
     last_day: Optional[str] = None
+    weekend_days: int = 0          # replays whose entry falls on the FX weekend (24/7 instruments only)
 
     @property
     def n(self) -> int:
@@ -155,8 +184,9 @@ class Counts:
 
 
 def history_replay(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_days: int,
-                   target_key: str = "tp1") -> Counts:
-    """The signal's SL/TP distances, re-applied to each earlier day's entry at the same UTC time of day."""
+                   target_key: str = "tp1", always_open: bool = False) -> Counts:
+    """The signal's SL/TP distances, re-applied to each earlier day's entry at the same UTC time of day.
+    always_open (crypto): weekend days are replayed like any other day; a missing bar is a data gap."""
     c = Counts()
     i = entry_index(bars, sig["created_at"])
     if i is None:
@@ -172,7 +202,8 @@ def history_replay(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_d
         t_open = entry_open - pd.Timedelta(days=d)
         j = pos.get(t_open)
         if j is None:
-            c.skip("no bar at that time (market closed or missing data)")
+            c.skip("no bar at that time (missing data, not filled)" if always_open
+                   else "no bar at that time (market closed or missing data)")
             continue
         end = t_open + BAR + pd.Timedelta(horizon)
         if end > signal_entry_close:
@@ -188,6 +219,8 @@ def history_replay(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_d
             c.skip("no bars in the window")
             continue
         c.add(t)
+        if always_open and _fx_weekend(t_open):
+            c.weekend_days += 1
         day = t_open.date().isoformat()
         c.first_day = day if c.first_day is None or day < c.first_day else c.first_day
         c.last_day = day if c.last_day is None or day > c.last_day else c.last_day
@@ -195,9 +228,11 @@ def history_replay(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_d
 
 
 # ---------------------------------------------------------------------------- C. simulation
-def build_pool(bars: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> Dict[int, np.ndarray]:
+def build_pool(bars: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp,
+               split_weekend: bool = False) -> Dict:
     """Per 5-minute UTC slot: rows of (open, high, low, close) / previous close and spread / previous close,
-    from bars in [start, end) whose previous bar is exactly 5 minutes earlier (gaps never make a move)."""
+    from bars in [start, end) whose previous bar is exactly 5 minutes earlier (gaps never make a move).
+    split_weekend (24/7): keys are (is_fx_weekend, slot), so weekend steps draw from weekend bars only."""
     seg = bars[(bars.index >= start) & (bars.index < end)]
     if len(seg) < 2:
         return {}
@@ -209,7 +244,15 @@ def build_pool(bars: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> Di
                               cur["low"].to_numpy() / prev_close, cur["close"].to_numpy() / prev_close,
                               cur["spread_price"].to_numpy() / prev_close])[contiguous]
     slots = ((idx[1:].hour * 60 + idx[1:].minute) // 5).to_numpy()[contiguous]
-    return {int(s): ratios[slots == s] for s in np.unique(slots)}
+    if not split_weekend:
+        return {int(s): ratios[slots == s] for s in np.unique(slots)}
+    wk = np.array([_fx_weekend(t) for t in idx[1:]], dtype=bool)[contiguous]
+    return {(bool(w), int(s)): ratios[(slots == s) & (wk == w)]
+            for w in (False, True) for s in np.unique(slots[wk == w])}
+
+
+def slot_of(t: pd.Timestamp) -> int:
+    return (t.hour * 60 + t.minute) // 5
 
 
 @dataclass
@@ -223,18 +266,20 @@ class SimResult:
     steps: int = 0
     skipped_steps: int = 0
     pool_bars: int = 0
+    weekend_steps: int = 0         # 24/7 only: simulated steps on the FX weekend
 
     def p(self, k: str) -> float:
         return getattr(self, k) / self.replays if self.replays else 0.0
 
 
 def simulate(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_days: int, replays: int, seed: int,
-             window: int = 2, target_key: str = "tp1") -> Optional[SimResult]:
+             window: int = 2, target_key: str = "tp1", always_open: bool = False) -> Optional[SimResult]:
     i = entry_index(bars, sig["created_at"])
     if i is None:
         return None
     entry_close = bars.index[i] + BAR
-    pool = build_pool(bars, entry_close - pd.Timedelta(days=lookback_days), entry_close)  # strictly before entry
+    pool = build_pool(bars, entry_close - pd.Timedelta(days=lookback_days), entry_close,   # strictly before entry
+                      split_weekend=always_open)
     res = SimResult(replays, seed, pool_bars=int(sum(len(v) for v in pool.values())))
     if not pool:
         return res
@@ -251,13 +296,18 @@ def simulate(bars: pd.DataFrame, sig: Dict, horizon: timedelta, lookback_days: i
     end = entry_close + pd.Timedelta(horizon)
     while t + BAR <= end and alive.any():
         res.steps += 1
-        if not is_fx_market_open(t.to_pydatetime()):
-            res.skipped_steps += 1
-            t += BAR
-            continue
-        slot = (t.hour * 60 + t.minute) // 5
-        rows = [pool[s % SLOTS] for s in range(slot - window, slot + window + 1) if (s % SLOTS) in pool]
-        if not rows:                                       # no history at this time of day: market closed
+        if always_open:
+            weekend = _fx_weekend(t)
+            res.weekend_steps += int(weekend)
+            keys = [(weekend, s % SLOTS) for s in range(slot_of(t) - window, slot_of(t) + window + 1)]
+        else:
+            if not is_fx_market_open(t.to_pydatetime()):
+                res.skipped_steps += 1
+                t += BAR
+                continue
+            keys = [s % SLOTS for s in range(slot_of(t) - window, slot_of(t) + window + 1)]
+        rows = [pool[k] for k in keys if k in pool and len(pool[k])]
+        if not rows:            # no history at this time of day: market closed (FX) / no such past bars (24/7)
             res.skipped_steps += 1
             t += BAR
             continue

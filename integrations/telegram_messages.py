@@ -34,6 +34,8 @@ def signal_message(c: SignalCandidate, spec: SymbolSpec, signal_id: Optional[int
     if c.warnings:
         warn = "\n\n⚠️ <b>Cautions:</b>\n" + "\n".join(f"• {esc(w)}" for w in c.warnings[:6])
     sl_pips = spec.to_pips(p.risk)
+    # crypto "pips" are an arbitrary per-coin unit: show the stop distance in price instead
+    sl_dist = f"{_p(p.risk, dg)} in price" if getattr(spec, "is_crypto", False) else f"{sl_pips:.1f} pips"
     head = f"{_icon(c.symbol, c.direction.value)} <b>{esc(c.symbol)} – {c.direction.value} SIGNAL</b>"
     if signal_id is not None:
         head += f"  <code>#{signal_id}</code>"
@@ -41,7 +43,7 @@ def signal_message(c: SignalCandidate, spec: SymbolSpec, signal_id: Optional[int
         f"{head}\n\n"
         f"<b>Direction:</b> {c.direction.value}\n"
         f"<b>Entry:</b> {_p(p.entry_low, dg)} – {_p(p.entry_high, dg)} (ref {_p(p.entry, dg)})\n"
-        f"<b>Stop Loss:</b> {_p(p.stop_loss, dg)}  ({sl_pips:.1f} pips)\n\n"
+        f"<b>Stop Loss:</b> {_p(p.stop_loss, dg)}  ({sl_dist})\n\n"
         f"<b>Take Profit:</b>\n{tps}\n\n"
         f"<b>Risk/Reward:</b> 1:{p.primary_rr:.1f}\n"
         f"<b>Timeframe:</b> {c.entry_timeframe} / {c.confirm_timeframe}\n"
@@ -121,13 +123,18 @@ def daily_report_message(day: str, created: Stats, closed: Stats, by_symbol: Dic
                          by_session: Dict[str, Stats], best_symbol: Optional[str], best_session: Optional[str],
                          open_count: int, all_time: Optional[Stats] = None,
                          activity: Optional[DayActivity] = None,
-                         open_list: Optional[List[OpenTrade]] = None) -> str:
+                         open_list: Optional[List[OpenTrade]] = None, weekend_note: bool = False) -> str:
     act = activity or DayActivity()
     opens = open_list or []
     open_r = sum(t.realized_r for t in opens)
     lines = [
         f"📊 <b>DAILY PERFORMANCE REPORT – {esc(day)}</b>",
         f"<i>Day: {esc(day)} 00:00–24:00 UTC</i>",
+    ]
+    if weekend_note:
+        lines.append("<i>Weekend: FX and gold are closed (Friday 17:00 to Sunday 17:00 New York), so today's signals "
+                     "come from crypto (24/7); FX/gold trades are tracked again once the market reopens.</i>")
+    lines += [
         "",
         f"<b>Signals issued today:</b> {created.total}",
         "",

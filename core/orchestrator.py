@@ -189,9 +189,12 @@ class SignalBot:
                           else "Signals continue WITHOUT news filtering."))
         self.poll_headlines(now)
         self.send_news_alerts(now)
-        if is_fx_market_open(now):
+        # FX/gold follow the FX week; crypto (24/7) is scanned and tracked every day, weekends included
+        fx_open = is_fx_market_open(now)
+        open_symbols = [s for s in self.cfg.active_symbols if fx_open or self.cfg.instrument(s).trades_24_7]
+        if open_symbols:
             self.update_open_signals(now)
-            for sym in self.cfg.active_symbols:
+            for sym in open_symbols:
                 if self._stop.is_set():
                     break
                 try:
@@ -216,9 +219,9 @@ class SignalBot:
     def portfolio_rejections(self, symbol: str, now: datetime) -> List[str]:
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         todays = [{"symbol": s.symbol} for s in self.db.signals_between(day_start, now + timedelta(seconds=1))]
-        active = [{"symbol": s.symbol, "currencies": self.cfg.instrument(s.symbol).currencies}
+        active = [{"symbol": s.symbol, "currencies": self.cfg.instrument(s.symbol).exposure_currencies}
                   for s in self.db.open_signals()]
-        return self.risk.check_limits(symbol, self.cfg.instrument(symbol).currencies, now, todays, active,
+        return self.risk.check_limits(symbol, self.cfg.instrument(symbol).exposure_currencies, now, todays, active,
                                       self.db.consecutive_losses(since=day_start), self.db.last_signal_time(symbol))
 
     def scan_symbol(self, symbol: str, now: datetime):
@@ -257,7 +260,10 @@ class SignalBot:
 
     # ------------------------------------------------------------------ tracking
     def update_open_signals(self, now: datetime) -> None:
+        fx_open = is_fx_market_open(now)
         for rec in self.db.open_signals():
+            if not fx_open and not self.cfg.instrument(rec.symbol).trades_24_7:
+                continue                    # FX/gold: no bars while the FX market is closed
             try:
                 self._update_signal(rec, now)
             except Exception as exc:
@@ -328,18 +334,43 @@ class SignalBot:
     def maybe_daily_tasks(self, now: datetime) -> None:
         hh, mm = (int(x) for x in self.cfg.runtime.daily_report_utc.split(":"))
         report_time = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if now < report_time or now.weekday() >= 5:
+        if now < report_time:
             return
         day = now.date().isoformat()
-        if self.db.kv_get("last_daily_report") == day:
-            return
-        self.send_daily_report(now)
-        self.run_review()
+        # Weekdays: always. Weekends: only when a 24/7 (crypto) instrument is enabled, so FX-only
+        # set-ups keep their weekday-only reports.
+        report_due = now.weekday() < 5 or self.has_24_7_symbols
+        if report_due and self.db.kv_get("last_daily_report") != day:
+            self.send_daily_report(now)
+            self.run_review()
+        else:
+            report_due = False
+        # The database is backed up once every day, weekends included (own marker, so a report that
+        # was already sent today never suppresses the backup and vice versa). The day is marked only
+        # after a successful backup; a failed one is retried at a later check (BACKUP_RETRY_MINUTES).
+        if self.db.kv_get("last_daily_backup") != day:
+            self._daily_backup(day)
+        if report_due:
+            self.db.kv_set("last_daily_report", day)
+
+    def _daily_backup(self, day: str) -> bool:
+        retry_at = getattr(self, "_backup_retry_at", None)
+        if retry_at is not None and time.monotonic() < retry_at:
+            return False                                 # failed recently: wait before retrying
         try:
             self.db.backup(self.cfg.runtime.backup_dir, self.cfg.runtime.backup_keep)
         except Exception as exc:
-            self.alert("backup", "warning", f"Database backup failed: {exc}")
-        self.db.kv_set("last_daily_report", day)
+            self._backup_retry_at = time.monotonic() + 60 * max(0, self.cfg.runtime.backup_retry_minutes)
+            self.alert("backup", "warning", f"Database backup failed (will retry): {exc}")
+            return False
+        # success (or a deliberate skip for a non-SQLite database, which a retry cannot change)
+        self._backup_retry_at = None
+        self.db.kv_set("last_daily_backup", day)
+        return True
+
+    @property
+    def has_24_7_symbols(self) -> bool:
+        return any(self.cfg.instrument(s).trades_24_7 for s in self.cfg.active_symbols)
 
     def build_daily_report(self, now: datetime) -> str:
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -354,7 +385,8 @@ class SignalBot:
         opens = open_trades(self.db.open_signals())
         return tm.daily_report_message(start.date().isoformat(), compute_stats(created), compute_stats(closed),
                                        by_symbol, by_session, best_of(by_symbol), best_of(by_session),
-                                       len(opens), all_time, activity=activity, open_list=opens)
+                                       len(opens), all_time, activity=activity, open_list=opens,
+                                       weekend_note=now.weekday() >= 5 and self.has_24_7_symbols)
 
     def send_daily_report(self, now: datetime) -> None:
         text = self.build_daily_report(now)
@@ -380,10 +412,14 @@ class SignalBot:
         open_sigs = self.db.open_signals()
         stats = compute_stats(self.db.all_closed())
         now = datetime.now(timezone.utc)
+        if is_fx_market_open(now):
+            session = session_label(now)
+        else:
+            session = "FX closed (weekend)" + (" - crypto 24/7 only" if self.has_24_7_symbols else "")
         return (f"🤖 <b>Status</b>\nProvider: {self.provider.name} "
                 f"({'connected' if self.provider.is_connected() else 'DISCONNECTED'})\n"
                 f"Calendar: {'OK' if self.calendar.available else 'UNAVAILABLE'}\n"
-                f"Session: {session_label(now)}\n"
+                f"Session: {session}\n"
                 f"Open signals: {len(open_sigs)}\n"
                 f"All-time resolved: {stats.resolved}, WR {fmt_pct(stats.win_rate)}, {stats.net_r:+.2f}R\n"
                 f"Uptime since {self.started_at:%Y-%m-%d %H:%M} UTC")

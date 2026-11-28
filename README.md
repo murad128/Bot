@@ -1,6 +1,7 @@
 # Forex & Gold Signal Bot (MT5 → analysis → Telegram)
 
-A **signal-only** analysis system for XAUUSD and the major FX pairs. It reads
+A **signal-only** analysis system for XAUUSD, the major FX pairs and five crypto CFDs
+(BTCUSD, ETHUSD, SOLUSD, XRPUSD, LTCUSD, scanned 24/7, weekends included). It reads
 market data from MetaTrader 5 (Vantage), combines multi-timeframe technical,
 price-action, Smart-Money-Concepts and fundamental filters, and sends
 explained signals to Telegram. It then tracks each signal's outcome, reports
@@ -73,7 +74,7 @@ tests/                       78 tests (unit, no-look-ahead, integration, end-to-
 
 | Step | Timeframes | What happens |
 |---|---|---|
-| Hard gates | – | allowed session, spread ≤ max **and** ≤ 3× the day's median spread, no signals in the first 60 min after the weekly open or the last 120 min before the weekly close, enough history, daily/active/currency limits, cooldown, consecutive-loss pause |
+| Hard gates | – | allowed session, spread ≤ max **and** ≤ 3× the day's median spread, no signals in the first 60 min after the weekly open or the last 120 min before the weekly close (FX/gold only), enough history, daily and per-symbol daily limits, one active signal per symbol, per-currency exposure, cooldown, consecutive-loss pause (no cap on the total number of active signals) |
 | HTF bias | D1 25 %, H4 40 %, H1 35 % | EMA 50/200 position and slope, Supertrend, SMC structure → direction or **wait** |
 | Setup | M15 | price **at** a valid OB/FVG, liquidity sweep, breakout-retest, or EMA pullback in trend |
 | Confirmation | M5 (M1 optional) | CHOCH/BOS or engulfing/pin bar in the trade direction |
@@ -83,6 +84,42 @@ tests/                       78 tests (unit, no-look-ahead, integration, end-to-
 
 No trigger means no signal, whatever the score. This is the main defence against
 "signals just to stay active".
+
+### Crypto (24/7)
+
+| | FX / gold | Crypto (BTC, ETH, SOL, XRP, LTC vs USD) |
+|---|---|---|
+| Scanning and tracking | Sunday 17:00 to Friday 17:00 New York | every day, weekends included |
+| Sessions | `ALLOWED_SESSIONS` / `GOLD_ALLOWED_SESSIONS` | `CRYPTO_ALLOWED_SESSIONS` (empty = 24/7) |
+| Weekly open / close buffers | yes | no (there is no weekend gap) |
+| News blackout | base + quote currency (gold: USD, wider tier-1 window) | USD events |
+| Exposure limit counts | base and quote currency | the coin only (BTC, ETH, ...), never the USD quote |
+| Session label on a weekend | – | `Weekend` |
+
+* **No global or crypto-specific active-signal cap.** `MAX_ACTIVE_SIGNALS` was removed (an old `.env`
+  value is ignored). Still enforced: one active signal per symbol, `MAX_ACTIVE_PER_CURRENCY`, the daily
+  and per-symbol daily limits, the consecutive-loss pause, the per-symbol cooldown and every
+  signal-quality filter. Counting the USD quote of each coin as exposure would have re-created a crypto
+  count cap (two coins would block a third, and EURUSD), so crypto exposure counts the coin.
+* **Daily tasks.** The daily report is sent on weekdays as before and, when a crypto symbol is enabled,
+  also on Saturday and Sunday (marked as a weekend report). The database is backed up **every day**,
+  weekends included, with its own once-per-day marker (`last_daily_backup`). The day is marked only
+  after a successful backup; a failed backup is retried at a later check (`BACKUP_RETRY_MINUTES`,
+  default 15; 0 = every check) and alerted (rate-limited).
+* **Symbol metadata.** Fallbacks = Vantage MT5: BTC/ETH/SOL/LTC 2 digits (point 0.01), XRP 4 digits
+  (point 0.0001). Live MT5 point/digits always win; a mismatch with the fallback is logged.
+* **Spreads.** A crypto "pip" is a per-coin price unit (BTC 1.0, ETH 0.1, SOL/LTC 0.01, XRP 0.0001);
+  the default `max_spread_pips` values are starting points. Check them against the broker's live
+  spreads and override with `INSTRUMENT_OVERRIDES`. Crypto signal messages show the stop distance in
+  price instead of pips.
+* **Time.** MT5 timestamps of the NY fall-back hour (one Sunday hour per year) are ambiguous on a
+  NY-close server and are dropped, not guessed; for FX the market is closed then. Backtest H4 bars of
+  that hour are kept under their real open time.
+* **Time Machine** (`tools/timemachine_report.py`): for crypto, weekends are replayed and simulated;
+  weekend simulation steps draw only from weekend bars; missing bars are never filled. They are counted
+  as missing data, and the report lists missing and weekend bars per symbol.
+* **`SYMBOLS` in `.env`.** If your `.env` sets `SYMBOLS` explicitly (the old example did), crypto stays
+  off until you add the five symbols to it.
 
 ### Important technical decisions
 

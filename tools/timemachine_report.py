@@ -43,6 +43,9 @@ LIMITATIONS = [
     "move price in ways no replay shows.",
     "Only the target (TP1 by default) vs the initial SL is measured, not the bot's partial closes, break-even "
     "stop or realised R. 'Neither' means still open when the horizon (clock time) ended.",
+    "Crypto (BTC/ETH/SOL/XRP/LTC) trades 24/7: weekends are replayed and simulated like any other time, and "
+    "weekend simulation steps draw only from weekend bars of the lookback. Missing crypto bars are never filled "
+    "or interpolated; they are counted as missing data and the affected replay day or step is skipped.",
     "This report is information only. It does not change any signal, filter, score, Entry, SL, TP or lot size.",
 ]
 
@@ -88,7 +91,12 @@ def read_history(history_dir: Path, symbol: str):
     bars = tm.prepare_bars(load_csv(str(path)))
     info = {"file": str(path), "status": "ok", "sha256": hashlib.sha256(raw).hexdigest(), "bars": len(bars),
             "first": bars.index[0].isoformat() if len(bars) else None,
-            "last": (bars.index[-1] + tm.BAR).isoformat() if len(bars) else None}
+            "last": (bars.index[-1] + tm.BAR).isoformat() if len(bars) else None,
+            "market": "24/7" if tm.is_crypto_symbol(symbol) else "FX week"}
+    if tm.is_crypto_symbol(symbol) and len(bars):
+        expected = int((bars.index[-1] - bars.index[0]) // tm.BAR) + 1
+        info["missing_bars"] = expected - len(bars)                 # data gaps (24/7): reported, never filled
+        info["weekend_bars"] = int(sum(tm._fx_weekend(t) for t in bars.index))
     return bars, info
 
 
@@ -126,20 +134,26 @@ def analyse(sig, bars, a):
     if tm.entry_index(bars, sig["created_at"]) is None or first > sig["created_at"]:
         out["status"] = "INSUFFICIENT DATA: the signal time is outside the cached bars"
         return out
-    act = tm.actual_path(bars, sig, horizon, a.target)
-    hist = tm.history_replay(bars, sig, horizon, a.lookback_days, a.target)
-    sim = tm.simulate(bars, sig, horizon, a.lookback_days, a.replays, a.seed + sig["id"], a.window, a.target)
+    always = tm.is_crypto_symbol(sig["symbol"])                     # crypto: 24/7, weekends are real trading
+    out["market"] = "24/7" if always else "FX week"
+    act = tm.actual_path(bars, sig, horizon, a.target, always_open=always)
+    hist = tm.history_replay(bars, sig, horizon, a.lookback_days, a.target, always_open=always)
+    sim = tm.simulate(bars, sig, horizon, a.lookback_days, a.replays, a.seed + sig["id"], a.window, a.target,
+                      always_open=always)
+    if always and act.missing_bars:
+        notes.append(f"{act.missing_bars} M5 bars missing on the actual path (24/7 market: data gap, not filled)")
     out.update(status="ok", notes=notes,
                actual={"result": act.result, "ambiguous": act.ambiguous, "bars": act.bars, "exit_time": act.exit_time,
-                       "complete": act.complete},
+                       "complete": act.complete, "missing_bars": act.missing_bars},
                history={"target": hist.target, "stop": hist.stop, "neither": hist.neither, "ambiguous": hist.ambiguous,
                         "n": hist.n, "skipped": hist.skipped, "first_day": hist.first_day, "last_day": hist.last_day,
+                        "weekend_days": hist.weekend_days,
                         "verdict": tm.verdict(hist.target, hist.stop, p_be),
                         "win_share_ci95": tm.wilson(hist.target, hist.target + hist.stop)},
                simulation=None if sim is None else {
                    "replays": sim.replays, "seed": sim.seed, "p_target": sim.p("target"), "p_stop": sim.p("stop"),
                    "p_neither": sim.p("neither"), "p_ambiguous": sim.p("ambiguous"), "pool_bars": sim.pool_bars,
-                   "steps": sim.steps, "skipped_steps": sim.skipped_steps,
+                   "steps": sim.steps, "skipped_steps": sim.skipped_steps, "weekend_steps": sim.weekend_steps,
                    "verdict": tm.verdict(sim.target, sim.stop, p_be)})
     return out
 
@@ -195,10 +209,12 @@ def to_markdown(meta, data_info, results, agg):
          f"- Simulation: {meta['replays']:,} paths per signal, seed {meta['seed']} + signal id, "
          f"time-of-day window ±{meta['window']} bars",
          "- Same-bar SL and target: counted as the STOP (conservative), also listed as ambiguous", "",
-         "## Data (cached M5, read-only)", "", "| Symbol | File | Bars | From (UTC) | To (UTC) | SHA-256 |",
-         "|---|---|---|---|---|---|"]
+         "## Data (cached M5, read-only)", "",
+         "| Symbol | Market | File | Bars | Missing bars (24/7) | Weekend bars | From (UTC) | To (UTC) | SHA-256 |",
+         "|---|---|---|---|---|---|---|---|---|"]
     for sym, d in sorted(data_info.items()):
-        L.append(f"| {sym} | {Path(d['file']).name} | {d.get('bars', 'missing')} | {d.get('first') or 'N/A'} | "
+        L.append(f"| {sym} | {d.get('market', 'N/A')} | {Path(d['file']).name} | {d.get('bars', 'missing')} | "
+                 f"{d.get('missing_bars', 'n/a')} | {d.get('weekend_bars', 'n/a')} | {d.get('first') or 'N/A'} | "
                  f"{d.get('last') or 'N/A'} | {(d.get('sha256') or 'N/A')[:16]} |")
     a = agg["actual"]
     h = agg["history"]
@@ -232,6 +248,8 @@ def to_markdown(meta, data_info, results, agg):
                                                                                         " (data incomplete)")
         hist_txt = (f"{hh['target']}/{hh['stop']}/{hh['neither']} of {hh['n']} "
                     f"({_pct(hv['win_share'])}, {hv['label']})")
+        if r.get("market") == "24/7":
+            hist_txt += f" · {hh.get('weekend_days', 0)} weekend days"
         sim_txt = "N/A" if not sm else (f"{_pct(sm['p_target'])}/{_pct(sm['p_stop'])}/{_pct(sm['p_neither'])} "
                                         f"(seed {sm['seed']}, {sm['verdict']['label']})")
         L.append(base + f" {act_txt} | {hist_txt} | {sim_txt} |")

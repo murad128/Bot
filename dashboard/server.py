@@ -35,7 +35,8 @@ if str(ROOT) not in sys.path:
 from core.performance_analyzer import breakdown, compute_stats  # noqa: E402  (pure, standard library only)
 
 HOST = "127.0.0.1"
-SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF")
+SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF",
+           "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD")      # = config FX_METAL_SYMBOLS + CRYPTO_SYMBOLS
 STAGES = ["Data", "Session & hours", "Spread", "Portfolio limits", "HTF trend", "M15 setup (SMC/ICT/PA)",
           "M5 confirmation", "News & macro", "Risk plan", "Score"]
 # first rejection text (exact wording from core/signal_engine.py & core/risk_management.py) -> failed stage
@@ -44,7 +45,7 @@ STAGE_RULES = [
     (0, r"Insufficient .* history|ATR unavailable"),
     (1, r"Outside allowed sessions|Weekly open buffer|weekly close"),
     (2, r"Spread .* pips > max|Abnormal spread"),
-    (3, r"limit|Maximum active|active signal already|exposure|cooldown|consecutive losses"),
+    (3, r"limit|active signal already|exposure|cooldown|consecutive losses"),
     (4, r"Higher-timeframe trend unclear|HTF bias too weak|H4 and H1 trends conflict"),
     (5, r"No \w+ M15 setup"),
     (6, r"No M5 confirmation"),
