@@ -36,14 +36,15 @@ from core.performance_analyzer import breakdown, compute_stats  # noqa: E402  (p
 
 HOST = "127.0.0.1"
 SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF",
-           "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD")      # = config FX_METAL_SYMBOLS + CRYPTO_SYMBOLS
+           "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD",
+           "USOUSD", "UKOUSD")      # = config FX_METAL_SYMBOLS + CRYPTO_SYMBOLS + OIL_SYMBOLS
 STAGES = ["Data", "Session & hours", "Spread", "Portfolio limits", "HTF trend", "M15 setup (SMC/ICT/PA)",
           "M5 confirmation", "News & macro", "Risk plan", "Score"]
 # first rejection text (exact wording from core/signal_engine.py & core/risk_management.py) -> failed stage
 STAGE_RULES = [
     (8, r"of ATR \(max|Structural stop too wide|wrong side of entry|Opposing liquidity|Risk/reward"),
     (0, r"Insufficient .* history|ATR unavailable"),
-    (1, r"Outside allowed sessions|Weekly open buffer|weekly close"),
+    (1, r"Outside allowed sessions|Outside broker trading hours|Weekly open buffer|weekly close"),
     (2, r"Spread .* pips > max|Abnormal spread"),
     (3, r"limit|active signal already|exposure|cooldown|consecutive losses"),
     (4, r"Higher-timeframe trend unclear|HTF bias too weak|H4 and H1 trends conflict"),

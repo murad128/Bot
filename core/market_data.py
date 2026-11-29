@@ -150,7 +150,7 @@ class MarketDataService:
                           max_spread_pips=inst.max_spread_pips, is_gold=inst.is_gold,
                           currencies=inst.currencies, commission_pips=inst.commission_pips,
                           slippage_pips=inst.slippage_pips, asset_class=inst.asset_class,
-                          exposure_currencies=inst.exposure_currencies)
+                          exposure_currencies=inst.exposure_currencies, trading_hours=inst.trading_hours)
         self._specs[symbol] = spec
         return spec
 

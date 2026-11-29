@@ -121,6 +121,27 @@ No trigger means no signal, whatever the score. This is the main defence against
 * **`SYMBOLS` in `.env`.** If your `.env` sets `SYMBOLS` explicitly (the old example did), crypto stays
   off until you add the five symbols to it.
 
+### Crude oil (USOUSD, UKOUSD)
+
+| | USOUSD (WTI) | UKOUSD (Brent) |
+|---|---|---|
+| Vantage MT5 | 3 digits (point 0.001), contract 1000, floating spread, stops level 50, USD, CFD | same |
+| Pip (spread limit, costs) | 0.01 (1 cent = 10 points), limit 6 pips (starting value) | same |
+| Broker hours (server time) | Mon–Thu 01:00–24:00 | Mon–Thu 03:00–24:00 |
+| Sessions | `OIL_ALLOWED_SESSIONS` (default London, New York) | same |
+| News / exposure | USD, like gold: shares the USD exposure limit (`MAX_ACTIVE_PER_CURRENCY`, 2) with XAUUSD and USD FX pairs; no separate OIL group | same |
+
+* Not crypto and not 24/7: scanned and tracked only during the FX week, with the weekly open/close
+  buffers, like FX and gold. The broker hours are checked on the MT5 **server** clock (New York + 7 h).
+* **Friday and the weekend are not assumed.** Only Monday–Thursday hours (from the MT5 specification)
+  are configured. On other days the bot relies on its live checks (fresh tick, fresh closed M5 bar).
+  Measure the real hours from the broker's bar history with `python main.py sessions --symbol USOUSD`
+  (read-only), then add the confirmed days, e.g.
+  `INSTRUMENT_OVERRIDES={"USOUSD": {"trading_hours": {"mon": [["01:00","24:00"]], ..., "fri": [["01:00","23:00"]]}}}`
+  (an override replaces the whole `trading_hours` value, so list every day).
+* Live MT5 point/digits win over the configured values (a mismatch is logged); `main.py check` also
+  prints the broker's contract size, stops level and spread type.
+
 ### Important technical decisions
 
 * **One engine for live and backtest.** `SignalEngine.evaluate` receives

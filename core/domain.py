@@ -102,8 +102,13 @@ class SymbolSpec:
     currencies: List[str] = field(default_factory=list)
     commission_pips: float = 0.0
     slippage_pips: float = 0.0
-    asset_class: str = "fx"             # fx | metal | crypto
+    asset_class: str = "fx"             # fx | metal | crypto | oil
     exposure_currencies: Optional[List[str]] = None   # None = same as `currencies`
+    trading_hours: Optional[Dict[str, Any]] = None    # broker hours, server clock (core/trading_hours.py)
+
+    @property
+    def is_oil(self) -> bool:
+        return self.asset_class == "oil"
 
     @property
     def is_crypto(self) -> bool:

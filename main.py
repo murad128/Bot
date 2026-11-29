@@ -119,7 +119,14 @@ def cmd_check(cfg, args):
                 spec = md.spec(s)
                 sp = f"{spec.to_pips(t.spread):.1f} pips (limit {spec.max_spread_pips:g})" if t else "n/a"
                 last = df.index[-1] if df is not None and len(df) else "n/a"
-                print(f"  ok {s} -> {bs}: last M5 bar {last}, spread {sp}, digits {spec.digits}")
+                info = prov.symbol_info(bs) or {}
+                extra = "".join(f", {k} {info[k]}" for k in ("contract_size", "stops_level", "spread_float",
+                                                             "currency_profit") if info.get(k) is not None)
+                print(f"  ok {s} -> {bs}: last M5 bar {last}, spread {sp}, digits {spec.digits}, "
+                      f"point {spec.point:g}{extra}")
+                if spec.trading_hours:
+                    from core.trading_hours import describe
+                    print(f"     trading hours: {describe(spec.trading_hours)}")
             prov.shutdown()
         else:
             print("  x could not connect")
@@ -192,6 +199,46 @@ def cmd_scan(cfg, args):
     return 0
 
 
+def cmd_sessions(cfg, args):
+    """Measure each symbol's trading hours from MT5 bar history (read-only) and compare with the config."""
+    from core.domain import Timeframe
+    from core.market_data import MarketDataService
+    from core.orchestrator import build_provider
+    from core.trading_hours import DAYS, describe, observed_sessions
+    prov = build_provider(cfg)
+    if not prov.connect():
+        print("Cannot connect to the data provider")
+        return 1
+    md = MarketDataService(prov, cfg)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=args.days)
+    symbols = [args.symbol.upper()] if args.symbol else cfg.active_symbols
+    try:
+        for sym in symbols:
+            df = md.get_range(sym, Timeframe.M5, start, end)
+            if df is None or df.empty:
+                print(f"{sym}: no M5 bars in the last {args.days} days")
+                continue
+            obs = observed_sessions(df.index, 5)
+            print(f"\n{sym}: {len(df)} M5 bars, {df.index[0]:%Y-%m-%d} to {df.index[-1]:%Y-%m-%d} UTC "
+                  "(times below are SERVER time, as in MT5 'Specification')")
+            print("  day  days  usual open-close  earliest open  latest close")
+            for d in DAYS:
+                o = obs[d]
+                if o["days"]:
+                    print(f"  {d.title()}  {o['days']:>4}  {o['usual_open']}-{o['usual_close']:<9}  "
+                          f"{o['earliest_open']:>13}  {o['latest_close']:>12}")
+                else:
+                    print(f"  {d.title()}     0  no bars")
+            inst = cfg.instrument(sym)
+            if inst.trading_hours:
+                print(f"  configured: {describe(inst.trading_hours)}")
+    finally:
+        prov.shutdown()
+    print("\nHolidays and data gaps lower 'days' and move 'earliest/latest'; use the 'usual' columns.")
+    return 0
+
+
 def cmd_download(cfg, args):
     from core.orchestrator import build_provider
     from core.market_data import MarketDataService
@@ -222,7 +269,7 @@ def _load_backtest_inputs(cfg, args):
     df = load_csv(args.data, server_utc_offset=args.server_offset, point=inst.point)
     spec = SymbolSpec(sym, sym, inst.point, inst.digits, inst.pip_size, inst.max_spread_pips, inst.is_gold,
                       inst.currencies, inst.commission_pips, inst.slippage_pips, inst.asset_class,
-                      inst.exposure_currencies)
+                      inst.exposure_currencies, inst.trading_hours)
     cal = None
     if args.calendar:
         cal = EconomicCalendar(CSVCalendar(args.calendar), max_staleness_hours=1e9)
@@ -389,6 +436,9 @@ def main(argv=None) -> int:
     sub.add_parser("check")
     p = sub.add_parser("scan")
     p.add_argument("--symbol")
+    p = sub.add_parser("sessions", help="measure trading hours per weekday from MT5 bar history (read-only)")
+    p.add_argument("--symbol")
+    p.add_argument("--days", type=int, default=60)
     p = sub.add_parser("download")
     p.add_argument("--symbol", required=True)
     p.add_argument("--days", type=int, default=365)
@@ -435,7 +485,7 @@ def main(argv=None) -> int:
     cfg = load_config()
     setup_logging(cfg)
     handler = {
-        "run": cmd_run, "diagnose": cmd_diagnose, "check": cmd_check, "scan": cmd_scan, "download": cmd_download,
+        "run": cmd_run, "diagnose": cmd_diagnose, "check": cmd_check, "sessions": cmd_sessions, "scan": cmd_scan, "download": cmd_download,
         "backtest": cmd_backtest, "walkforward": cmd_walkforward, "report": cmd_report,
         "review": cmd_review, "recommendations": cmd_recommendations, "test-telegram": cmd_test_telegram,
         "backup": cmd_backup, "restore": cmd_restore,

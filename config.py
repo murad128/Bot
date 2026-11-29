@@ -12,7 +12,7 @@ import json
 import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from core.sessions import CRYPTO_BASES, is_crypto_symbol  # noqa: F401  (pure; no config import there)
 
@@ -79,7 +79,12 @@ class InstrumentConfig:
     enabled: bool = True
     priority: int = 1           # lower = scanned first
     broker_symbol: Optional[str] = None  # override e.g. "XAUUSD+" on Vantage
-    asset_class: str = ""       # fx | metal | crypto ("" = derived from the symbol)
+    asset_class: str = ""       # fx | metal | crypto | oil ("" = derived from the symbol)
+    # Broker trading hours on the MT5 SERVER clock, e.g. {"mon": [["01:00", "24:00"]]}; only the weekdays
+    # listed are enforced, others are unverified (see core/trading_hours.py). None = not restricted.
+    trading_hours: Optional[Dict[str, Any]] = None
+    contract_size: Optional[float] = None   # broker metadata, informational (live value from MT5 wins)
+    stops_level_points: Optional[int] = None  # broker minimum SL/TP distance in points, informational
 
     def __post_init__(self):
         if not self.asset_class:
@@ -88,6 +93,10 @@ class InstrumentConfig:
     @property
     def is_crypto(self) -> bool:
         return self.asset_class == "crypto"
+
+    @property
+    def is_oil(self) -> bool:
+        return self.asset_class == "oil"
 
     @property
     def trades_24_7(self) -> bool:
@@ -105,8 +114,8 @@ class InstrumentConfig:
     @property
     def currencies(self) -> List[str]:
         """Currencies whose news can move this instrument (news blackout and news alerts)."""
-        if self.is_gold or self.base in ("XAU", "XAG"):
-            return ["USD"]
+        if self.is_gold or self.base in ("XAU", "XAG") or self.is_oil:
+            return ["USD"]            # gold and crude oil are USD-priced commodities
         if self.is_crypto:
             return [self.quote]          # no calendar covers coins; USD macro events still move them
         return [self.base, self.quote]
@@ -115,13 +124,29 @@ class InstrumentConfig:
     def exposure_currencies(self) -> List[str]:
         """Currencies counted by the per-currency exposure limit (MAX_ACTIVE_PER_CURRENCY).
 
-        FX and gold: the same as `currencies`. Crypto: the coin only. Counting the USD quote of every
-        coin would make the exposure limit a de-facto cap on the number of active crypto signals (and
-        would let two coins block EURUSD), which is exactly the count restriction that was removed.
+        FX, gold and crude oil: the same as `currencies` (XAUUSD, USOUSD and UKOUSD all count as USD and
+        share the USD limit; there is no separate OIL group). Crypto: the coin only. Counting the USD
+        quote of every coin would make the exposure limit a de-facto cap on the number of active crypto
+        signals (and would let two coins block EURUSD), which is exactly the count restriction that was
+        removed.
         """
         if self.is_crypto:
             return [self.base]
         return self.currencies
+
+
+OIL_SYMBOLS = ("USOUSD", "UKOUSD")
+
+
+def _oil(symbol: str, open_hhmm: str, max_spread_pips: float) -> "InstrumentConfig":
+    # Vantage MT5: 3 digits (point 0.001), contract 1000 barrels, floating spread, stops level 50 points,
+    # USD margin/profit, CFD. pip = 0.01 (1 cent = 10 points). Trading hours from the MT5 specification:
+    # Monday-Thursday open_hhmm-24:00 server time; Friday and the weekend are NOT assumed (verify with
+    # `python main.py sessions` and add them via INSTRUMENT_OVERRIDES). Spread limit/costs: starting values.
+    hours = {d: [[open_hhmm, "24:00"]] for d in ("mon", "tue", "wed", "thu")}
+    return InstrumentConfig(symbol, 0.001, 3, 0.01, max_spread_pips=max_spread_pips, commission_pips=0.0,
+                            slippage_pips=1.0, priority=3, broker_symbol=symbol, asset_class="oil",
+                            trading_hours=hours, contract_size=1000.0, stops_level_points=50)
 
 
 def asset_class_of(symbol: str, is_gold: bool = False) -> str:
@@ -130,6 +155,8 @@ def asset_class_of(symbol: str, is_gold: bool = False) -> str:
         return "metal"
     if is_crypto_symbol(s):
         return "crypto"
+    if s in OIL_SYMBOLS:
+        return "oil"
     return "fx"
 
 
@@ -159,6 +186,10 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentConfig] = {
                                slippage_pips=3.0, priority=2, asset_class="crypto"),
     "LTCUSD": InstrumentConfig("LTCUSD", 0.01, 2, 0.01, max_spread_pips=40.0, commission_pips=0.0,
                                slippage_pips=3.0, priority=2, asset_class="crypto"),
+    # Crude oil CFDs (Vantage MT5 broker symbols): WTI and Brent. Not 24/7; follow the FX week plus
+    # their own broker trading hours. Spread limits are starting values (pip = 0.01 = 1 cent).
+    "USOUSD": _oil("USOUSD", "01:00", max_spread_pips=6.0),
+    "UKOUSD": _oil("UKOUSD", "03:00", max_spread_pips=6.0),
 }
 FX_METAL_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF")
 CRYPTO_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD")
@@ -313,6 +344,10 @@ class AnalysisConfig:
     # Crypto trades 24/7: empty = every hour of every day, weekends included. The FX weekly-open /
     # weekly-close buffers above do not apply to 24/7 instruments.
     crypto_allowed_sessions: List[str] = field(default_factory=lambda: _env_list("CRYPTO_ALLOWED_SESSIONS", []))
+    # Crude oil (USOUSD/UKOUSD): same liquid-session default as FX and gold. The broker trading hours of
+    # each instrument (InstrumentConfig.trading_hours) are checked in addition.
+    oil_allowed_sessions: List[str] = field(default_factory=lambda: _env_list(
+        "OIL_ALLOWED_SESSIONS", ["London", "New York"]))
 
 
 @dataclass
@@ -375,6 +410,12 @@ class Config:
         s = self.scoring
         if not (0 < s.min_score <= 100):
             problems.append("MIN_SIGNAL_SCORE must be in (0, 100]")
+        from core.trading_hours import normalise
+        for sym, inst in self.instruments.items():
+            try:
+                normalise(inst.trading_hours)
+            except (ValueError, TypeError, IndexError) as exc:
+                problems.append(f"{sym}: invalid trading_hours ({exc})")
         if not self.telegram.enabled:
             problems.append("Telegram not configured (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID) - messages will be written to the dry-run log only")
         return problems

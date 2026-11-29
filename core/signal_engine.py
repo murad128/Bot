@@ -39,6 +39,7 @@ from core.sessions import (is_session_allowed, minutes_since_week_open, minutes_
                            primary_session_for, session_label_for)
 from core.smc_analysis import SMCAnalyzer, SMCSnapshot
 from core.technical_analysis import compute_indicators
+from core.trading_hours import describe, trading_status
 
 log = logging.getLogger(__name__)
 
@@ -145,11 +146,18 @@ class SignalEngine:
             return res
         if spec.trades_24_7:
             allowed = cfg.analysis.crypto_allowed_sessions          # empty = 24/7, weekends included
+        elif spec.is_oil:
+            allowed = cfg.analysis.oil_allowed_sessions
         else:
             allowed = cfg.analysis.gold_allowed_sessions if spec.is_gold else cfg.analysis.allowed_sessions
         if not is_session_allowed(ctx.now, allowed):
             res.rejections.append(f"Outside allowed sessions ({', '.join(allowed)})")
             return res
+        if spec.trading_hours:                      # broker hours; unverified weekdays rely on live data
+            inside, verified = trading_status(ctx.now, spec.trading_hours)
+            if verified and not inside:
+                res.rejections.append(f"Outside broker trading hours ({describe(spec.trading_hours)})")
+                return res
         spread = ctx.ask - ctx.bid
         spread_pips = spec.to_pips(spread)
         if spread_pips > spec.max_spread_pips:

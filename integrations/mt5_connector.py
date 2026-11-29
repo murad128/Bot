@@ -303,7 +303,11 @@ class MT5DataProvider(DataProvider):
             return None
         return {"point": info.point, "digits": info.digits,
                 "contract_size": getattr(info, "trade_contract_size", None),
-                "spread_points": getattr(info, "spread", None)}
+                "spread_points": getattr(info, "spread", None),
+                "spread_float": getattr(info, "spread_float", None),
+                "stops_level": getattr(info, "trade_stops_level", None),
+                "currency_profit": getattr(info, "currency_profit", None),
+                "currency_margin": getattr(info, "currency_margin", None)}
 
     # ------------------------------------------------------------------ data
     def _tf(self, tf: Timeframe):

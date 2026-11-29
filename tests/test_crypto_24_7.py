@@ -63,7 +63,8 @@ def test_fx_and_gold_instruments_are_unchanged():
 def test_crypto_instruments_are_added_and_trade_24_7():
     cfg = load_config()
     assert CRYPTO_SYMBOLS == ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD")
-    assert set(cfg.active_symbols) == set(FX_METAL_SYMBOLS) | set(CRYPTO_SYMBOLS)
+    assert set(CRYPTO_SYMBOLS) <= set(cfg.active_symbols)
+    assert set(cfg.active_symbols) == set(FX_METAL_SYMBOLS) | set(CRYPTO_SYMBOLS) | {"USOUSD", "UKOUSD"}
     for sym in CRYPTO_SYMBOLS:
         i = cfg.instrument(sym)
         assert i.asset_class == "crypto" and i.trades_24_7 and i.enabled and not i.is_gold
