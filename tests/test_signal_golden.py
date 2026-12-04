@@ -197,11 +197,17 @@ EXPECTED = {
         ["2024-02-22T09:00:00+00:00", "BUY", "OB_RETEST", 67.1, 1.25107, 1.24964, [1.25249, 1.25392, 1.25535], 0.001428],
         ["2024-02-22T09:05:00+00:00", "BUY", "OB_RETEST", 67.1, 1.25124, 1.24964, [1.25284, 1.25445, 1.25605], 0.001603],
     ],
-    'gold_messages_sha256': "55f3a3a2c52fe615506670086d64bc833230564fa33903534c6e7c35907c1978",
-    'eur_messages_sha256': "693a43675a2c63a0185baea609092cc4c8e721573a1c450748e0bfb5936c9fb4",
-    'event_messages_sha256': "e7116374aa17486dd1aafec4547a212e05ae858c85f84b9b431dba496aaa0196",
-    'fixture_signal_text': "🟡 <b>XAUUSD – BUY SIGNAL</b>  <code>#7</code>\n\n<b>Direction:</b> BUY\n<b>Entry:</b> 1999.70 – 2000.00 (ref 2000.00)\n<b>Stop Loss:</b> 1997.00  (30.0 pips)\n\n<b>Take Profit:</b>\nTP1: 2003.00  (1.0R)\nTP2: 2006.00  (2.0R)\nTP3: 2009.00  (3.0R)\n\n<b>Risk/Reward:</b> 1:2.0\n<b>Timeframe:</b> M15 / H1\n<b>Market Trend:</b> Bullish\n<b>Setup:</b> Ob Retest\n<b>Signal Score:</b> 84/100 (Strong)\n\n<b>Technical Reasons:</b>\n• H1 bullish market structure\n• M15 liquidity sweep\n\n⚠️ <b>Cautions:</b>\n• High volatility\n\n<b>Session:</b> London\n<b>Signal Status:</b> ACTIVE\n<b>Time:</b> 2024-03-04 10:00 UTC\n\n<i>Signal only - not financial advice. No result is guaranteed; the score measures confluence, not probability of success.</i>",
+    'gold_messages_sha256': "741d9d0f3013b3111d453f7c3f70dd811d9a40e18ecd399bfc203d2895a563a9",
+    'eur_messages_sha256': "0cb62d90ffb103f329812a7d001625a5eb7bef9826ae559acb2764678dee0cb1",
+    'event_messages_sha256': "27bba6b0b065d53fcc4391e71ee1b9ef34a5809eaa90bc10b850f2bb3eb7992a",
+    'fixture_signal_text': "<b>[SMC/ICT]</b>\n🟡 <b>XAUUSD – BUY SIGNAL</b>  <code>#7</code>\n\n<b>Direction:</b> BUY\n<b>Entry:</b> 1999.70 – 2000.00 (ref 2000.00)\n<b>Stop Loss:</b> 1997.00  (30.0 pips)\n\n<b>Take Profit:</b>\nTP1: 2003.00  (1.0R)\nTP2: 2006.00  (2.0R)\nTP3: 2009.00  (3.0R)\n\n<b>Risk/Reward:</b> 1:2.0\n<b>Timeframe:</b> M15 / H1\n<b>Market Trend:</b> Bullish\n<b>Setup:</b> Ob Retest\n<b>Signal Score:</b> 84/100 (Strong)\n\n<b>Technical Reasons:</b>\n• H1 bullish market structure\n• M15 liquidity sweep\n\n⚠️ <b>Cautions:</b>\n• High volatility\n\n<b>Session:</b> London\n<b>Signal Status:</b> ACTIVE\n<b>Time:</b> 2024-03-04 10:00 UTC\n\n<i>Signal only - not financial advice. No result is guaranteed; the score measures confluence, not probability of success.</i>",
 }
+# Message hashes BEFORE the strategy label line "<b>[SMC/ICT]</b>" was added (multi-strategy release).
+# The label is the only change: removing it must reproduce these exactly (test below).
+PRE_LABEL = {"gold_messages_sha256": "55f3a3a2c52fe615506670086d64bc833230564fa33903534c6e7c35907c1978",
+             "eur_messages_sha256": "693a43675a2c63a0185baea609092cc4c8e721573a1c450748e0bfb5936c9fb4",
+             "event_messages_sha256": "e7116374aa17486dd1aafec4547a212e05ae858c85f84b9b431dba496aaa0196"}
+LABEL = "<b>[SMC/ICT]</b>\n"
 # ------------------------------------------------------------------------------------------------------------
 
 
@@ -239,6 +245,20 @@ def _summary(cands, spec):
                      round(p.entry, 6), round(p.stop_loss, 6), [round(x, 6) for x in p.take_profits], round(p.risk, 6)])
         texts.append(tm.signal_message(c, spec, n))
     return rows, hashlib.sha256("\n\x00".join(texts).encode("utf-8")).hexdigest()
+
+
+def _event_only_texts():
+    from integrations import telegram_messages as tm
+    from tests.test_telegram_db import candidate
+    from core.signal_tracker import record_from_candidate
+    rec = record_from_candidate(candidate("XAUUSD", datetime(2024, 3, 4, 10, 0, tzinfo=timezone.utc)))
+    rec.id = 7
+    texts = []
+    for kind, price, r in (("TP1_HIT", 2003.0, 1.0), ("TP2_HIT", 2006.0, 2.0), ("TP3_HIT", 2009.0, 3.0),
+                           ("SL_HIT", 1997.0, -1.0), ("BE_HIT", 2000.0, 0.0), ("EXPIRED", 2001.5, 0.5)):
+        texts.append(tm.event_message(rec, kind, price, r, 2))
+    texts.append(tm.event_message(rec, "CANCELLED", 1999.2, -0.27, 2, "M15 structure invalidated"))
+    return texts
 
 
 def _event_texts():
@@ -289,3 +309,27 @@ def test_report_tool_does_not_change_signals_or_messages(cfg, tmp_path):
     for key in ("gold_signals", "eur_signals", "gold_messages_sha256", "eur_messages_sha256",
                 "event_messages_sha256", "fixture_signal_text"):
         assert got[key] == EXPECTED[key], key
+
+
+def test_strategy_label_is_the_only_change_to_smc_messages(cfg):
+    """SMC/ICT decisions are pinned above; here: without the new label line every message is byte-identical."""
+    import copy
+    from integrations import telegram_messages as tm
+
+    def stripped_hash(cands, spec):
+        texts = [tm.signal_message(c, spec, n) for n, c in enumerate(cands, 1)]
+        assert all(t.startswith(LABEL) for t in texts)
+        return hashlib.sha256("\n\x00".join(t[len(LABEL):] for t in texts).encode("utf-8")).hexdigest()
+
+    gold = _engine_signals(copy.deepcopy(cfg), GOLD, 3, 864)
+    eur = _engine_signals(copy.deepcopy(cfg), EUR, 5, 864)
+    assert stripped_hash(gold, GOLD) == PRE_LABEL["gold_messages_sha256"]
+    assert stripped_hash(eur, EUR) == PRE_LABEL["eur_messages_sha256"]
+    from tests.test_telegram_db import candidate
+    first = tm.signal_message(candidate(), GOLD, 7)
+    assert first.startswith(LABEL)
+    ev_hash, fixture = _event_texts()
+    assert fixture == first
+    rec_texts = [first[len(LABEL):]] + _event_only_texts()
+    assert hashlib.sha256("\n\x00".join(rec_texts).encode("utf-8")).hexdigest() == PRE_LABEL["event_messages_sha256"]
+

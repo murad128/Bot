@@ -35,6 +35,7 @@ ALLOWLIST: Dict[str, Optional[Tuple[str, ...]]] = {
     "mt5": ("server_utc_offset", "server_time_mode", "require_demo", "symbol_suffix", "dxy_symbol"),
     "runtime": ("scan_interval_s", "tracker_interval_s", "stale_tick_seconds"),
     "data_provider": None,
+    "strategies": None,        # strategy settings (no secrets / paths)
 }
 
 

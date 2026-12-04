@@ -15,6 +15,7 @@ or retries never produce duplicate messages.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import signal as _signal
 import threading
@@ -33,6 +34,9 @@ from core.risk_management import RiskManager
 from core.sessions import is_fx_market_open, session_label
 from core.signal_engine import MarketContext, SignalEngine, prepare_frame
 from core.signal_tracker import SignalTracker
+from core.strategy_diagnostics import StrategyDiagnostics
+from core.strategies import label_of
+from core.strategy_selector import MultiStrategyEngine, live_strategies, shadow_strategies, strategy_of
 from core.trade_review import TradeReviewer, review_signal
 from database.database import Database, _aware
 from integrations import telegram_messages as tm
@@ -68,6 +72,9 @@ class SignalBot:
         self.fund = FundamentalAnalyzer(cfg.news, self.calendar, self.macro, self.news)
         self.risk = RiskManager(cfg.risk)
         self.engine = SignalEngine(cfg, self.fund, self.risk)
+        self.multi = MultiStrategyEngine(self.engine)
+        self.diag = StrategyDiagnostics(self.db)
+        self._last_strategy_eval: Dict[str, str] = {}
         self.tracker = SignalTracker(self.db, cfg.risk)
         self.notifier = notifier or TelegramNotifier(cfg.telegram, self.db,
                                                      dry_run_path=str(Path(cfg.log_dir) / "telegram_dryrun.log"))
@@ -203,6 +210,7 @@ class SignalBot:
                     log.exception("Scan %s failed: %s", sym, exc)
                     self.alert(f"scan:{sym}", "warning", f"Analysis of {sym} failed: {exc}")
         self.maybe_daily_tasks(now)
+        self.diag.flush()
         self.notifier.flush_outbox()
 
     # ------------------------------------------------------------------ analysis
@@ -216,13 +224,68 @@ class SignalBot:
             frames[tf] = prepare_frame(df)
         return frames
 
-    def portfolio_rejections(self, symbol: str, now: datetime) -> List[str]:
+    def portfolio_rejections(self, symbol: str, now: datetime, source: str = "live",
+                             strategy: Optional[str] = None) -> List[str]:
+        if source != "live":
+            return self._shadow_portfolio_rejections(symbol, now, source, strategy)
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         todays = [{"symbol": s.symbol} for s in self.db.signals_between(day_start, now + timedelta(seconds=1))]
         active = [{"symbol": s.symbol, "currencies": self.cfg.instrument(s.symbol).exposure_currencies}
                   for s in self.db.open_signals()]
         return self.risk.check_limits(symbol, self.cfg.instrument(symbol).exposure_currencies, now, todays, active,
                                       self.db.consecutive_losses(since=day_start), self.db.last_signal_time(symbol))
+
+    def _shadow_portfolio_rejections(self, symbol: str, now: datetime, source: str, strategy: str) -> List[str]:
+        """The SAME limits, computed only from this strategy's own shadow records: a shadow strategy behaves
+        as if it ran alone, and live records / live limits never see shadow ones (and vice versa)."""
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        mine = lambda rows: [r for r in rows if strategy_of(r) == strategy]  # noqa: E731
+        todays = mine(self.db.signals_between(day_start, now + timedelta(seconds=1), source=source))
+        active = [{"symbol": s.symbol, "currencies": self.cfg.instrument(s.symbol).exposure_currencies}
+                  for s in mine(self.db.open_signals(source=source))]
+        closed = sorted((r for r in mine(self.db.closed_between(day_start, now + timedelta(seconds=1), source=source))
+                         if r.outcome in ("WIN", "LOSS", "BREAKEVEN")), key=lambda r: _aware(r.closed_at))
+        losses = 0
+        for r in reversed(closed):
+            if r.outcome != "LOSS":
+                break
+            losses += 1
+        recent = [r for r in mine(self.db.signals_between(now - timedelta(days=2), now + timedelta(seconds=1),
+                                                          source=source)) if r.symbol == symbol]
+        last = max((_aware(r.created_at) for r in recent), default=None)
+        return self.risk.check_limits(symbol, self.cfg.instrument(symbol).exposure_currencies, now,
+                                      [{"symbol": r.symbol} for r in todays], active, losses, last)
+
+    def _log_strategy(self, symbol: str, mode: str, name: str, res) -> None:
+        txt = ("SIGNAL" if res.candidate is not None else
+               f"no signal: {res.rejections[0] if res.rejections else '-'}")
+        key = f"{symbol}:{mode}:{name}"
+        if self._last_strategy_eval.get(key) != txt:
+            log.info("STRATEGY %s %s [%s] %s", symbol, mode, name, txt)
+            self._last_strategy_eval[key] = txt
+
+    def scan_shadow(self, symbol: str, now: datetime, ctx) -> List:
+        """SHADOW forward test: evaluate the not-yet-live strategies on the same live bars. Their signals are
+        stored with source="shadow", tracked, never sent to Telegram and never part of any live limit.
+        Any error is logged only, so shadow mode can never disturb the live bot."""
+        stored = []
+        day = now.date().isoformat()
+        for name in shadow_strategies(self.cfg):
+            try:
+                sctx = dataclasses.replace(ctx, portfolio_rejections=self.portfolio_rejections(
+                    symbol, now, source="shadow", strategy=name))
+                res = self.multi.evaluate_one(name, sctx)
+                rec = self.tracker.register(res.candidate, source="shadow") if res.candidate is not None else None
+                self.diag.record(day, "shadow", name, res, signal=rec is not None)
+                self._log_strategy(symbol, "shadow", name, res)
+                if rec is not None:
+                    log.info("SHADOW signal #%s %s %s [%s] score %.0f (not sent)", rec.id, symbol, rec.direction,
+                             name, rec.score)
+                    stored.append(rec)
+            except Exception as exc:
+                log.warning("Shadow strategy %s on %s failed (live unaffected): %s", name, symbol, exc)
+                self.diag.record(day, "shadow", name, None, error=f"{type(exc).__name__}: {exc}")
+        return stored
 
     def scan_symbol(self, symbol: str, now: datetime):
         m5 = self.market.get_candles(symbol, Timeframe.M5, self.cfg.analysis.bars["M5"])
@@ -242,21 +305,42 @@ class SignalBot:
             return None
         spec = self.market.spec(symbol)
         ctx = MarketContext(symbol, spec, now, frames, tick.bid, tick.ask, self.portfolio_rejections(symbol, now))
-        res = self.engine.evaluate(ctx)
-        summary = (f"score={res.score:.0f} " if res.score is not None else "") + \
-                  ("SIGNAL" if res.accepted else f"no signal: {res.rejections[0] if res.rejections else '-'}")
+        names = live_strategies(self.cfg)
+        multi = self.multi.evaluate(ctx, names)
+        res = multi.results["SMC_ICT"]                   # the per-symbol log line keeps its SMC/ICT meaning
+        cand = multi.candidate
+        if cand is not None:
+            summary = f"score={cand.score:.0f} SIGNAL"
+            direction = cand.direction.value
+        else:
+            reason = multi.conflict or (res.rejections[0] if res.rejections else "-")
+            summary = (f"score={res.score:.0f} " if res.score is not None else "") + f"no signal: {reason}"
+            direction = res.direction.value if res.direction else "-"
         if self._last_eval.get(symbol) != summary:
-            log.info("%s %s %s", symbol, res.direction.value if res.direction else "-", summary)
+            log.info("%s %s %s", symbol, direction, summary)
             self._last_eval[symbol] = summary
-        if res.candidate is None:
-            return res
-        rec = self.tracker.register(res.candidate)
+        if multi.conflict:
+            log.info("%s: %s", symbol, multi.conflict)
+        rec = self.tracker.register(cand) if cand is not None else None
+        day = now.date().isoformat()
+        for name in names:
+            r = multi.results[name]                      # THIS strategy's own result (an error becomes its result)
+            self.diag.record(day, "live", name, r, signal=rec is not None and strategy_of(cand) == name,
+                             conflict=multi.conflict if r.candidate is not None else None,
+                             error=multi.errors.get(name))
+            if len(names) > 1:
+                self._log_strategy(symbol, "live", name, r)
+        for name, err in multi.errors.items():           # isolated failure: visible, rate-limited per strategy
+            self.alert(f"strategy:{name}", "warning",
+                       f"Strategy {label_of(name)} failed on {symbol} ({err}); the other strategies continue.")
+        self.scan_shadow(symbol, now, ctx)
+        out = res if len(names) == 1 else multi           # SMC/ICT only (default): same result as before
         if rec is None:
-            return res
-        msg = tm.signal_message(res.candidate, spec, rec.id)
+            return out
+        msg = tm.signal_message(cand, spec, rec.id)
         self.notifier.send(msg, kind="signal", key=f"signal:{rec.id}")
-        self._capture_snapshot(rec.id, res.candidate, ctx)   # learning capture: after delivery, isolated
-        return res
+        self._capture_snapshot(rec.id, cand, ctx)            # learning capture: after delivery, isolated
+        return out
 
     # ------------------------------------------------------------------ tracking
     def update_open_signals(self, now: datetime) -> None:
@@ -269,8 +353,24 @@ class SignalBot:
             except Exception as exc:
                 log.exception("Tracking signal %s failed: %s", rec.id, exc)
                 self.alert(f"track:{rec.id}", "warning", f"Tracking of signal #{rec.id} failed: {exc}")
+        self.update_shadow_signals(now, fx_open)
 
-    def _update_signal(self, rec, now: datetime) -> None:
+    def update_shadow_signals(self, now: datetime, fx_open: bool) -> None:
+        """Track open SHADOW signals with the same rules, silently (no Telegram, no alerts)."""
+        try:
+            rows = self.db.open_signals(source="shadow")
+        except Exception as exc:
+            log.warning("Shadow tracking skipped: %s", exc)
+            return
+        for rec in rows:
+            if not fx_open and not self.cfg.instrument(rec.symbol).trades_24_7:
+                continue
+            try:
+                self._update_signal(rec, now, notify=False)
+            except Exception as exc:
+                log.warning("Tracking shadow signal %s failed (live unaffected): %s", rec.id, exc)
+
+    def _update_signal(self, rec, now: datetime, notify: bool = True) -> None:
         spec = self.market.spec(rec.symbol)
         last = _aware(rec.last_checked_at) or _aware(rec.created_at)
         minutes = int((now - last).total_seconds() // 60) + 5
@@ -278,7 +378,7 @@ class SignalBot:
         tick = self.market.get_tick(rec.symbol)
         spread = tick.spread if tick else rec.spread
         events = self.tracker.update_with_bars(rec, bars, spread) if bars is not None and not bars.empty else []
-        for e in events:
+        for e in events if notify else ():
             self.notifier.send(tm.event_message(rec, e.kind, e.price, e.r, spec.digits), kind="event",
                                key=f"event:{rec.id}:{e.kind}")
         if rec.outcome == "OPEN" and rec.tp_hits == 0 and tick is not None:
@@ -289,7 +389,7 @@ class SignalBot:
                 if reason:
                     px = tick.bid if rec.direction == "BUY" else tick.ask
                     ev = self.tracker.cancel(rec, px, now, reason)
-                    if ev:
+                    if ev and notify:
                         self.notifier.send(tm.event_message(rec, "CANCELLED", px, ev.r, spec.digits, reason),
                                            kind="event", key=f"event:{rec.id}:CANCELLED")
         if rec.outcome != "OPEN" and not (rec.review or {}).get("notes"):
@@ -343,6 +443,8 @@ class SignalBot:
         if report_due and self.db.kv_get("last_daily_report") != day:
             self.send_daily_report(now)
             self.run_review()
+            for line in self.diag.summary_lines(day) if getattr(self, "diag", None) else []:
+                log.info("Strategy summary %s: %s", day, line)
         else:
             report_due = False
         # The database is backed up once every day, weekends included (own marker, so a report that
@@ -386,7 +488,24 @@ class SignalBot:
         return tm.daily_report_message(start.date().isoformat(), compute_stats(created), compute_stats(closed),
                                        by_symbol, by_session, best_of(by_symbol), best_of(by_session),
                                        len(opens), all_time, activity=activity, open_list=opens,
-                                       weekend_note=now.weekday() >= 5 and self.has_24_7_symbols)
+                                       weekend_note=now.weekday() >= 5 and self.has_24_7_symbols,
+                                       strategy_section=self.strategy_section(start, end))
+
+    def strategy_section(self, start: datetime, end: datetime) -> Optional[str]:
+        """Per-strategy summary for the daily report: live results and (clearly separated) SHADOW forward test."""
+        try:
+            live_closed = self.db.closed_between(start, end)
+            live_created = self.db.signals_between(start, end)
+            sh_created = self.db.signals_between(start, end, source="shadow")
+            sh_closed = self.db.closed_between(start, end, source="shadow")
+            sh_all = self.db.all_closed(source="shadow")
+            diag = getattr(self, "diag", None)
+            day = diag.day(start.date().isoformat()) if diag is not None else {}
+            return tm.strategy_report_section(live_created, live_closed, sh_created, sh_closed, sh_all, day,
+                                              strategy_of)
+        except Exception as exc:                       # reporting only: never break the daily report
+            log.warning("Strategy section of the daily report failed: %s", exc)
+            return None
 
     def send_daily_report(self, now: datetime) -> None:
         text = self.build_daily_report(now)
@@ -420,6 +539,8 @@ class SignalBot:
                 f"({'connected' if self.provider.is_connected() else 'DISCONNECTED'})\n"
                 f"Calendar: {'OK' if self.calendar.available else 'UNAVAILABLE'}\n"
                 f"Session: {session}\n"
+                f"Strategies: live {', '.join(live_strategies(self.cfg))}"
+                f"{'; shadow ' + ', '.join(shadow_strategies(self.cfg)) if shadow_strategies(self.cfg) else ''}\n"
                 f"Open signals: {len(open_sigs)}\n"
                 f"All-time resolved: {stats.resolved}, WR {fmt_pct(stats.win_rate)}, {stats.net_r:+.2f}R\n"
                 f"Uptime since {self.started_at:%Y-%m-%d %H:%M} UTC")

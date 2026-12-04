@@ -28,7 +28,7 @@ from backtesting import timemachine_odds as tm  # noqa: E402
 from backtesting.historical_data import load_csv  # noqa: E402  (pure pandas reader)
 
 COLS = ("id, symbol, direction, setup_type, score, entry, stop_loss, tp1, tp2, tp3, risk, rr, atr, spread, "
-        "status, outcome, tp_hits, realized_r, created_at, closed_at")
+        "status, outcome, tp_hits, realized_r, created_at, closed_at, context")
 LIMITATIONS = [
     "Small samples: a handful of live signals cannot establish an edge; treat every number as a description.",
     "The simulation draws each M5 bar independently from the same time of day, so it removes volatility "
@@ -78,6 +78,10 @@ def read_signals(db: Path, source: str, ids=None):
     if ids:
         rows = [r for r in rows if r["id"] in set(ids)]
     for r in rows:
+        try:
+            r["strategy"] = (json.loads(r.pop("context") or "{}") or {}).get("strategy") or "SMC_ICT"
+        except (ValueError, TypeError, AttributeError):
+            r["strategy"] = "SMC_ICT"
         r["created_at"] = _utc(r["created_at"])
         r["closed_at"] = _utc(r["closed_at"]) if r["closed_at"] else None
     return rows
@@ -116,7 +120,8 @@ def analyse(sig, bars, a):
     reward = abs(sig[a.target] - sig["entry"])
     k = reward / risk if risk else None
     p_be = tm.break_even(k)
-    out = {"id": sig["id"], "symbol": sig["symbol"], "direction": sig["direction"], "setup": sig["setup_type"],
+    out = {"id": sig["id"], "symbol": sig["symbol"], "strategy": sig.get("strategy", "SMC_ICT"),
+           "direction": sig["direction"], "setup": sig["setup_type"],
            "created_at": sig["created_at"].isoformat(), "entry": sig["entry"], "stop_loss": sig["stop_loss"],
            "target": sig[a.target], "target_r": k, "break_even": p_be,
            "sl_distance": risk, "sl_distance_atr": (risk / sig["atr"]) if sig.get("atr") else None,
@@ -186,6 +191,8 @@ def aggregate(results):
         "simulation_mean": {k: (sum(s[k] for s in sims) / len(sims)) if sims else None
                             for k in ("p_target", "p_stop", "p_neither")},
         "mean_break_even": mean_be,
+        "by_strategy": {s: sum(1 for r in results if r.get("strategy", "SMC_ICT") == s)
+                        for s in sorted({r.get("strategy", "SMC_ICT") for r in results})},
     }
 
 
@@ -201,8 +208,11 @@ def to_markdown(meta, data_info, results, agg):
     L = ["# Time Machine odds report (offline)", "",
          f"Generated {meta['generated_at']} UTC · code {meta['code_version']} · read-only · information only", "",
          "## Run", "",
-         f"- Signals: source `{meta['source']}`, {agg['signals_total']} found, {agg['signals_analysed']} analysed, "
+         f"- Signals: source `{meta['source']}`"
+         + (" (SHADOW forward test: hypothetical signals, never sent or traded)" if meta['source'] == "shadow" else "")
+         + f", {agg['signals_total']} found, {agg['signals_analysed']} analysed, "
          f"{agg['signals_insufficient']} with insufficient data",
+         "- By strategy: " + ", ".join(f"{k} {v}" for k, v in agg.get("by_strategy", {}).items()),
          f"- Signal dates: {meta['signal_first'] or 'N/A'} to {meta['signal_last'] or 'N/A'}",
          f"- Target: {meta['target'].upper()} vs the initial SL · horizon {meta['horizon_hours']} h (clock time) · "
          f"lookback {meta['lookback_days']} days",
@@ -229,13 +239,13 @@ def to_markdown(meta, data_info, results, agg):
           f"{_pct(s['p_stop'])}, neither {_pct(s['p_neither'])}",
           f"- **Mean break-even win share**: {_pct(agg['mean_break_even'])}", "",
           "## Per signal", "",
-          "| # | Symbol | Dir | Created (UTC) | Entry | SL | Target | k (R) | Break-even | SL in ATR | Bot result "
-          "| Actual path | History T/S/N (win share, verdict) | Simulation T/S/N (verdict) |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| # | Symbol | Strategy | Dir | Created (UTC) | Entry | SL | Target | k (R) | Break-even | SL in ATR "
+          "| Bot result | Actual path | History T/S/N (win share, verdict) | Simulation T/S/N (verdict) |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in results:
         k_txt = "N/A" if r["target_r"] is None else "%.2f" % r["target_r"]
         atr_txt = "N/A" if r["sl_distance_atr"] is None else "%.2f" % r["sl_distance_atr"]
-        base = (f"| {r['id']} | {r['symbol']} | {r['direction']} | {r['created_at'][:16]} | {r['entry']} | "
+        base = (f"| {r['id']} | {r['symbol']} | {r.get('strategy', 'SMC_ICT')} | {r['direction']} | {r['created_at'][:16]} | {r['entry']} | "
                 f"{r['stop_loss']} | {r['target']} | {k_txt} | {_pct(r['break_even'])} | {atr_txt} "
                 f"| {r['bot_result']} |")
         if r.get("status") != "ok":

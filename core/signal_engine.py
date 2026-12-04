@@ -44,6 +44,7 @@ from core.trading_hours import describe, trading_status
 log = logging.getLogger(__name__)
 
 REQUIRED_TFS = (Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4)
+SMC_ICT = "SMC_ICT"          # strategy id of this engine (attribution stored in the signal context)
 MIN_BARS = 220
 
 
@@ -131,9 +132,10 @@ class SignalEngine:
             break
         return None
 
-    # ------------------------------------------------------------------ main
-    def evaluate(self, ctx: MarketContext) -> EvaluationResult:
-        res = EvaluationResult(symbol=ctx.symbol, time=ctx.now, candidate=None)
+    # ------------------------------------------------------------------ shared gates (all strategies)
+    def hard_gates(self, ctx: MarketContext, res: EvaluationResult) -> bool:
+        """Data sufficiency, sessions, broker hours, spread, weekly buffers, abnormal spread and portfolio
+        limits. Shared by every strategy; appends the rejection reason and returns False on failure."""
         cfg = self.cfg
         spec = ctx.spec
 
@@ -143,7 +145,7 @@ class SignalEngine:
             if df is None or len(df) < MIN_BARS:
                 res.rejections.append(f"Insufficient {tf.value} history ({0 if df is None else len(df)} bars)")
         if res.rejections:
-            return res
+            return False
         if spec.trades_24_7:
             allowed = cfg.analysis.crypto_allowed_sessions          # empty = 24/7, weekends included
         elif spec.is_oil:
@@ -152,35 +154,67 @@ class SignalEngine:
             allowed = cfg.analysis.gold_allowed_sessions if spec.is_gold else cfg.analysis.allowed_sessions
         if not is_session_allowed(ctx.now, allowed):
             res.rejections.append(f"Outside allowed sessions ({', '.join(allowed)})")
-            return res
+            return False
         if spec.trading_hours:                      # broker hours; unverified weekdays rely on live data
             inside, verified = trading_status(ctx.now, spec.trading_hours)
             if verified and not inside:
                 res.rejections.append(f"Outside broker trading hours ({describe(spec.trading_hours)})")
-                return res
+                return False
         spread = ctx.ask - ctx.bid
         spread_pips = spec.to_pips(spread)
         if spread_pips > spec.max_spread_pips:
             res.rejections.append(f"Spread {spread_pips:.1f} pips > max {spec.max_spread_pips}")
-            return res
+            return False
         a = cfg.analysis
         # FX weekly-open/close buffers protect against the weekend gap; a 24/7 market has none
         if not spec.trades_24_7 and minutes_since_week_open(ctx.now) < a.week_open_buffer_min:
             res.rejections.append(f"Weekly open buffer ({a.week_open_buffer_min} min): gaps and wide spreads")
-            return res
+            return False
         if not spec.trades_24_7 and minutes_to_week_close(ctx.now) < a.week_close_buffer_min:
             res.rejections.append(f"Too close to the weekly close ({a.week_close_buffer_min} min): weekend gap risk")
-            return res
+            return False
         m5_spreads = ctx.frames[Timeframe.M5]["spread_price"].tail(288) if "spread_price" in ctx.frames[Timeframe.M5] else None
         if m5_spreads is not None:
             typical = float(m5_spreads.median()) if m5_spreads.notna().sum() >= 50 else float("nan")
             if typical > 0 and spread > a.abnormal_spread_mult * typical:
                 res.rejections.append(f"Abnormal spread {spread_pips:.1f} pips (> {a.abnormal_spread_mult:g}x typical "
                                       f"{spec.to_pips(typical):.1f})")
-                return res
+                return False
         if ctx.portfolio_rejections:
             res.rejections.extend(ctx.portfolio_rejections)
+            return False
+
+        return True
+
+    def fundamental_gate(self, spec: SymbolSpec, direction: Direction, now: datetime,
+                         res: EvaluationResult) -> Optional[FundamentalAssessment]:
+        """News blackout and gold macro conflicts. Shared by every strategy; None = rejected."""
+        a = self.cfg.analysis
+        if self.fundamentals is not None:
+            fa = self.fundamentals.assess(spec, direction, now)
+        else:
+            fa = FundamentalAssessment(False, None, 0.5, warnings=["Fundamental module disabled"])
+        if fa.blocked:
+            res.rejections.append(fa.block_reason or "News blackout")
+            return None
+        if spec.is_gold and fa.conflicts > a.gold_max_macro_conflicts:
+            res.rejections.append(f"Gold macro contradicts the technical {direction.value} "
+                                  f"({fa.conflicts} conflicting inputs)")
+            return None
+        return fa
+
+    # ------------------------------------------------------------------ main
+    def evaluate(self, ctx: MarketContext) -> EvaluationResult:
+        res = EvaluationResult(symbol=ctx.symbol, time=ctx.now, candidate=None)
+        cfg = self.cfg
+        spec = ctx.spec
+
+        # ---- 1. hard gates (shared with the other strategies) ---------------
+        if not self.hard_gates(ctx, res):
             return res
+        a = cfg.analysis
+        spread = ctx.ask - ctx.bid
+        spread_pips = spec.to_pips(spread)
 
         f = ctx.frames
         m5, m15, h1, h4 = f[Timeframe.M5], f[Timeframe.M15], f[Timeframe.H1], f[Timeframe.H4]
@@ -263,17 +297,9 @@ class SignalEngine:
             res.rejections.append(f"No M5 confirmation for {name} M15 setup")
             return res
 
-        # ---- 4. fundamentals ---------------------------------------------
-        if self.fundamentals is not None:
-            fa = self.fundamentals.assess(spec, direction, ctx.now)
-        else:
-            fa = FundamentalAssessment(False, None, 0.5, warnings=["Fundamental module disabled"])
-        if fa.blocked:
-            res.rejections.append(fa.block_reason or "News blackout")
-            return res
-        if spec.is_gold and fa.conflicts > a.gold_max_macro_conflicts:
-            res.rejections.append(f"Gold macro contradicts the technical {direction.value} "
-                                  f"({fa.conflicts} conflicting inputs)")
+        # ---- 4. fundamentals (shared) ------------------------------------
+        fa = self.fundamental_gate(spec, direction, ctx.now, res)
+        if fa is None:
             return res
 
         # ---- 5. risk plan ------------------------------------------------
@@ -482,6 +508,7 @@ class SignalEngine:
                 "fund_conflict": fa.conflict, "fund_data": fa.data_available,
                 "components": {x.name: round(x.score, 3) for x in comps},
                 "tags": sorted(set(_tags(setup, smc15, smc5, m5_pattern, m15_pattern, bo, fa))),
+                "strategy": SMC_ICT,
             },
         )
         res.candidate = cand

@@ -71,6 +71,7 @@ class Candidate:
     warnings: List[str]
     entry_timeframe: str = "M15"
     confirm_timeframe: str = "H1"
+    strategy: str = "SMC_ICT"
     # outcome (filled by simulate)
     status: str = "ACTIVE"
     outcome: str = "OPEN"
@@ -250,6 +251,81 @@ class Backtester:
                 log.info("%s backtest %d%% (%d candidates, %.0fs)", data.symbol, 100 * (i - lo) // (hi - lo),
                          len(cands), _time.monotonic() - t0)
         return cands
+
+    # ------------------------------------------------------------------ multi-strategy collection
+    def collect_multi(self, data: PreparedData, strategies=("SMC_ICT", "TREND_PULLBACK", "BREAKOUT_RETEST"),
+                      start: Optional[datetime] = None, end: Optional[datetime] = None,
+                      rejections: Optional[Dict[str, Counter]] = None) -> Dict[str, List[Candidate]]:
+        """One pass over the bars: every strategy alone, plus "COMBINED" = the live selection (same-direction:
+        highest score; opposite: STRATEGY_CONFLICT_POLICY). Uses the configured thresholds (no floors);
+        each candidate is simulated once. Only closed bars up to the decision time are passed (no look-ahead)."""
+        from core.strategy_selector import MultiStrategyEngine, select, strategy_of
+        cfg = self.cfg
+        fund = FundamentalAnalyzer(cfg.news, self.calendar, macro=None, news_provider=None,
+                                   block_if_unavailable=False)
+        multi = MultiStrategyEngine(SignalEngine(cfg, fund))
+        base = data.frames[Timeframe.M5]
+        base_close_ns = data.close_ns[Timeframe.M5]
+        spreads = base["spread_price"].to_numpy() if "spread_price" in base else np.full(len(base), np.nan)
+        closes = base["close"].to_numpy()
+        lo = 0 if start is None else int(base.index.searchsorted(pd.Timestamp(start)))
+        hi = len(base) if end is None else int(base.index.searchsorted(pd.Timestamp(end)))
+        out: Dict[str, List[Candidate]] = {s: [] for s in list(strategies) + ["COMBINED"]}
+        rej = rejections if rejections is not None else {}
+        for s in list(strategies) + ["COMBINED"]:
+            rej.setdefault(s, Counter())
+        last_key: Dict[str, int] = {}
+        sim_cache: Dict[tuple, Candidate] = {}
+        st = cfg.strategies
+
+        def to_candidate(c, i, now) -> Candidate:
+            key = (strategy_of(c), i)
+            if key not in sim_cache:
+                p = c.plan
+                cand = Candidate(
+                    symbol=data.symbol, time=now, bar_index=i, direction=c.direction.value, setup_type=c.setup_type,
+                    score=c.score, component_scores={x.name: x.score for x in c.components}, entry=p.entry,
+                    stop_loss=p.stop_loss, take_profits=list(p.take_profits), rr=p.primary_rr,
+                    room_r=p.room_to_obstacle_r, session_bucket=c.context.get("session_bucket", ""),
+                    context=c.context, warnings=list(c.warnings), entry_timeframe=c.entry_timeframe,
+                    confirm_timeframe=c.confirm_timeframe, strategy=strategy_of(c))
+                self.simulate(cand, data)
+                sim_cache[key] = cand
+            return copy.copy(sim_cache[key])
+
+        def fresh(name, c, i) -> bool:
+            key = f"{name}:{c.direction.value}:{c.setup_type}"
+            if i - last_key.get(key, -10 ** 9) <= 3:            # same setup on consecutive bars
+                return False
+            last_key[key] = i
+            return True
+
+        for i in range(lo, hi):
+            now_ns = int(base_close_ns[i])
+            now = pd.Timestamp(now_ns, unit="ns", tz="UTC").to_pydatetime()
+            frames = self._frames_at(data, now_ns)
+            sp = spreads[i] if not np.isnan(spreads[i]) else data.default_spread
+            bid = float(closes[i])
+            ctx = MarketContext(data.symbol, data.spec, now, frames, bid, bid + sp)
+            bar = []
+            for s in strategies:
+                r = multi.evaluate_one(s, ctx)
+                if r.candidate is None:
+                    if r.rejections:
+                        rej[s][_norm_reason(r.rejections[0])] += 1
+                    continue
+                bar.append(r.candidate)
+                if fresh(s, r.candidate, i):
+                    out[s].append(to_candidate(r.candidate, i, now))
+            chosen, conflict = select(bar, st.conflict_policy, st.conflict_min_margin)
+            if conflict:
+                rej["COMBINED"][_norm_reason(conflict)] += 1
+            if chosen is not None and fresh("COMBINED", chosen, i):
+                cand = to_candidate(chosen, i, now)
+                extra = {k: chosen.context[k] for k in ("confirmed_by", "confirming_scores") if k in chosen.context}
+                cand.context = dict(cand.context, **extra)       # keeps confirmed_by (and any cancel_reason)
+                out["COMBINED"].append(cand)
+        return out
 
     def simulate(self, cand: Candidate, data: PreparedData) -> None:
         spec, r = data.spec, self.cfg.risk

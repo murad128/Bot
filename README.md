@@ -252,6 +252,66 @@ Safety guards that always apply:
 - `MT5_REQUIRE_DEMO=true`: the bot refuses to connect to a non-demo account.
 - `main.py run` refuses `DATA_PROVIDER=csv`; with `--offline`, Telegram is forced off.
 
+## 3b. Three strategies (SMC/ICT, Trend Pullback, Breakout + Retest)
+
+| Strategy | Label | Logic | Live by default |
+|---|---|---|---|
+| A SMC/ICT | `[SMC/ICT]` | the existing engine, unchanged (decisions pinned by the golden test) | yes |
+| B Trend Pullback | `[TREND PULLBACK]` | H1 trend (EMA 50/200, slope, ADX) → M15 pullback to EMA 20 holding EMA 50 → closed M5 engulfing / pin bar / EMA reclaim; not extended | yes |
+| C Breakout + Retest | `[BREAKOUT RETEST]` | previous-day, Asian/London/New York or consolidation level → M15 **close** beyond it (strength + body; never a wick) → M5 retest within tolerance and time → confirming M5 close; not extended | yes |
+
+* **Same risk pipeline for all.** Sessions, oil broker hours, crypto 24/7, weekly buffers, spread and
+  abnormal-spread limits, news blackout, gold macro, the structural SL / 1R-2R-3R / min RR / room check,
+  and the portfolio limits (daily 6, per symbol 2, one active per symbol, currency exposure 2,
+  consecutive losses, cooldown) are the same code for every strategy. No global and no per-strategy
+  active-signal cap. B and C never require an SMC setup.
+* **Scoring (B, C):** HTF trend 20, entry confirmation 20, structure/level 15, momentum 10, tick volume 10,
+  risk/reward 15, session & market 10; thresholds `TREND_SCORE_THRESHOLD` / `BREAKOUT_SCORE_THRESHOLD`
+  (70). Starting values, not proven: validate with `strategies-report`.
+* **One market move = one alert.** All live strategies are evaluated on the same closed bar. Same
+  direction → the highest score is sent, the others are stored as `confirmed_by`; opposite directions →
+  `STRATEGY_CONFLICT_POLICY=skip` sends nothing and logs "Strategy conflict". The one-active-signal-per-
+  symbol rule and the cooldown then cover every strategy. Attribution lives in the signal's `context`
+  JSON (`strategy`, `confirmed_by`); the database schema is unchanged.
+* **Shadow mode** (optional, `STRATEGY_SHADOW_MODE=false` by default): a strategy whose `*_ENABLED` flag
+  is `false` can run on the live bars with its hypothetical signals stored as `source="shadow"`, tracked
+  silently, never sent, and never part of any live count (daily limit, active signals, exposure, losses,
+  cooldown). Shadow results appear in the daily report under **SHADOW forward test** and with
+  `python tools/timemachine_report.py --source shadow`.
+* **Diagnostics.** Every evaluation has a first rejection reason; per strategy and mode they are counted
+  daily (`STRATEGY ...` log lines, kv `strategy_diagnostics`), summarised in the log and in the daily
+  Telegram report.
+* **Live delivery.** All three strategies send Telegram signals by default. B and C have not been validated
+  on real history yet: run `strategies-report` (below) and watch their live results per strategy in the
+  daily report. To stop one, set `TREND_PULLBACK_ENABLED=false` or `BREAKOUT_RETEST_ENABLED=false` (optionally
+  with `STRATEGY_SHADOW_MODE=true` to keep measuring it without sending) and restart.
+
+### Strategy backtest on real MT5 history (run on the VPS)
+
+The container that built this has no market data; every number must come from your MT5 history.
+
+1. Download 365 days of M5 bars for each instrument (read-only MT5 calls; files go to `CSV_DATA_DIR`,
+   default `data\history`):
+
+   ```bat
+   for %s in (XAUUSD EURUSD GBPUSD USDJPY GBPJPY AUDUSD NZDUSD USDCAD USDCHF BTCUSD ETHUSD SOLUSD XRPUSD LTCUSD USOUSD UKOUSD) do python main.py download --symbol %s --days 365 --timeframes M5
+   ```
+   (in a `.bat` file write `%%s`). The bot may keep running: `download` only reads.
+2. Run the comparison (does not touch bot.db, MT5 or Telegram; one process per instrument with `--jobs`):
+
+   ```bat
+   python main.py strategies-report --days 365 --jobs 4
+   ```
+   Optional: `--calendar data\calendar_history.csv` (historical news, otherwise the news filter is NOT
+   applied in the backtest), `--symbols EURUSD,XAUUSD`, `--test-fraction 0.3`. Expect a long run time
+   (minutes per instrument per strategy).
+3. Read `logs\reports\strategies\<UTC>\report.md`: SMC/ICT alone, Trend Pullback alone, Breakout Retest
+   alone and ALL combined, each replayed as a portfolio with the live rules, for TRAIN and the
+   out-of-sample TEST period: signals, wins, losses, win rate, average reward/risk, profit factor, max
+   drawdown, average holding time, signals per day/week, per instrument, plus rejection reasons per
+   strategy. The command optimises nothing; if you tune a setting, tune on TRAIN and judge on TEST.
+   More signals alone is not an improvement.
+
 ## 4. Backtesting & validation workflow
 
 ```

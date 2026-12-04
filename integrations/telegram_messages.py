@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 from core.domain import SignalCandidate, SymbolSpec
 from core.performance_analyzer import DayActivity, OpenTrade, Stats, fmt_pct, fmt_pf
+from core.strategies import label_of
 
 DISCLAIMER = ("<i>Signal only - not financial advice. No result is guaranteed; "
               "the score measures confluence, not probability of success.</i>")
@@ -39,7 +40,14 @@ def signal_message(c: SignalCandidate, spec: SymbolSpec, signal_id: Optional[int
     head = f"{_icon(c.symbol, c.direction.value)} <b>{esc(c.symbol)} – {c.direction.value} SIGNAL</b>"
     if signal_id is not None:
         head += f"  <code>#{signal_id}</code>"
+    ctx = c.context or {}
+    strategy = ctx.get("strategy") or "SMC_ICT"
+    why = f"<b>Why:</b> {esc(ctx['explanation'])}\n" if ctx.get("explanation") else ""
+    also = ""
+    if ctx.get("confirmed_by"):
+        also = "<b>Also confirmed by:</b> " + ", ".join(esc(label_of(s)) for s in ctx["confirmed_by"]) + "\n"
     return (
+        f"<b>[{esc(label_of(strategy))}]</b>\n"
         f"{head}\n\n"
         f"<b>Direction:</b> {c.direction.value}\n"
         f"<b>Entry:</b> {_p(p.entry_low, dg)} – {_p(p.entry_high, dg)} (ref {_p(p.entry, dg)})\n"
@@ -49,7 +57,8 @@ def signal_message(c: SignalCandidate, spec: SymbolSpec, signal_id: Optional[int
         f"<b>Timeframe:</b> {c.entry_timeframe} / {c.confirm_timeframe}\n"
         f"<b>Market Trend:</b> {esc(c.trend_label)}\n"
         f"<b>Setup:</b> {esc(c.setup_type.replace('_', ' ').title())}\n"
-        f"<b>Signal Score:</b> {c.score:.0f}/100 ({esc(c.grade)})\n\n"
+        f"<b>Signal Score:</b> {c.score:.0f}/100 ({esc(c.grade)})\n"
+        f"{why}{also}\n"
         f"<b>Technical Reasons:</b>\n{reasons}"
         f"{warn}\n\n"
         f"<b>Session:</b> {esc(c.session)}\n"
@@ -123,7 +132,8 @@ def daily_report_message(day: str, created: Stats, closed: Stats, by_symbol: Dic
                          by_session: Dict[str, Stats], best_symbol: Optional[str], best_session: Optional[str],
                          open_count: int, all_time: Optional[Stats] = None,
                          activity: Optional[DayActivity] = None,
-                         open_list: Optional[List[OpenTrade]] = None, weekend_note: bool = False) -> str:
+                         open_list: Optional[List[OpenTrade]] = None, weekend_note: bool = False,
+                         strategy_section: Optional[str] = None) -> str:
     act = activity or DayActivity()
     opens = open_list or []
     open_r = sum(t.realized_r for t in opens)
@@ -170,6 +180,8 @@ def daily_report_message(day: str, created: Stats, closed: Stats, by_symbol: Dic
         lines += ["", "<b>By instrument (closed today):</b>"] + [f"• {_row(k, v)}" for k, v in by_symbol.items()]
     if by_session:
         lines += ["", "<b>By session (closed today):</b>"] + [f"• {_row(k, v)}" for k, v in by_session.items()]
+    if strategy_section:
+        lines += ["", strategy_section]
     if all_time is not None and all_time.resolved:
         lines += ["", f"<b>All-time:</b> {all_time.resolved} resolved, WR {fmt_pct(all_time.win_rate)}, "
                       f"{all_time.net_r:+.2f}R, PF {fmt_pf(all_time.profit_factor)}, "
@@ -189,3 +201,48 @@ def daily_report_message(day: str, created: Stats, closed: Stats, by_symbol: Dic
 def system_message(level: str, text: str) -> str:
     icon = {"error": "🚨", "warning": "⚠️", "info": "ℹ️", "ok": "✅"}.get(level, "ℹ️")
     return f"{icon} <b>System {esc(level.upper())}</b>\n{esc(text)}\n<i>{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC</i>"
+
+
+def _stats_line(name: str, st: Stats) -> str:
+    return (f"• {esc(name)}: {st.total} signals, closed {st.wins}W/{st.losses}L/{st.breakeven}BE, "
+            f"WR {fmt_pct(st.win_rate)}, PF {fmt_pf(st.profit_factor)}, {st.net_r:+.2f}R, "
+            f"max DD {st.max_drawdown_r:.2f}R")
+
+
+def strategy_report_section(live_created, live_closed, shadow_created, shadow_closed, shadow_all, diag_day: dict,
+                            strategy_of) -> Optional[str]:
+    """Daily per-strategy summary. LIVE results and the SHADOW forward test are kept strictly apart."""
+    from collections import Counter
+    from core.performance_analyzer import compute_stats
+
+    def by_strategy(rows):
+        groups = {}
+        for r in rows:
+            groups.setdefault(strategy_of(r), []).append(r)
+        return groups
+
+    lines = ["<b>Strategies today</b>"]
+    live = diag_day.get("live", {})
+    for name in sorted(set(by_strategy(live_created)) | set(by_strategy(live_closed)) | set(live)):
+        d = live.get(name, {})
+        created = len(by_strategy(live_created).get(name, []))
+        closed = compute_stats(by_strategy(live_closed).get(name, []))
+        rej = Counter(d.get("rejections", {})).most_common(1)
+        lines.append(f"• [{esc(label_of(name))}] {created} sent, {d.get('evaluations', 0)} evaluations, "
+                     f"{d.get('conflicts', 0)} conflicts; closed today {closed.wins}W/{closed.losses}L"
+                     + (f"; ⚠️ {d['errors']} errors" if d.get("errors") else "")
+                     + (f"; most common rejection: {esc(rej[0][0])}" if rej else ""))
+    shadow = diag_day.get("shadow", {})
+    if shadow or shadow_created or shadow_closed or shadow_all:
+        lines += ["", "<b>SHADOW forward test</b> <i>(not sent, not traded, no effect on live risk limits)</i>"]
+        sc, sx = by_strategy(shadow_created), by_strategy(shadow_closed)
+        for name in sorted(set(sc) | set(sx) | set(shadow)):
+            d = shadow.get(name, {})
+            rej = Counter(d.get("rejections", {})).most_common(1)
+            lines.append(f"• [{esc(label_of(name))}] today {len(sc.get(name, []))} hypothetical signals, "
+                         f"{len(sx.get(name, []))} closed; {d.get('evaluations', 0)} evaluations"
+                         + (f"; most common rejection: {esc(rej[0][0])}" if rej else ""))
+        for name, rows in sorted(by_strategy(shadow_all).items()):
+            lines.append(_stats_line(f"[{label_of(name)}] shadow all-time", compute_stats(rows)))
+    return "\n".join(lines) if len(lines) > 1 else None
+

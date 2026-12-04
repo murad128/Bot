@@ -351,6 +351,50 @@ class AnalysisConfig:
 
 
 @dataclass
+class StrategyConfig:
+    """Strategy B (Trend Pullback) and C (Breakout + Retest), next to the existing SMC/ICT engine (A).
+
+    Defaults are STARTING VALUES, not tuned for profit: validate with `python main.py strategies-report`
+    on real history. All strategies go through the same gates, risk plan and portfolio limits."""
+    # live Telegram delivery for B and C (default ON, like SMC/ICT). Optional shadow mode: a strategy that is
+    # NOT enabled can be evaluated on live data and stored as source="shadow" (never sent, never counted in
+    # live risk limits). With all three live there is nothing to shadow.
+    trend_pullback_enabled: bool = _env_bool("TREND_PULLBACK_ENABLED", True)
+    breakout_retest_enabled: bool = _env_bool("BREAKOUT_RETEST_ENABLED", True)
+    shadow_mode: bool = _env_bool("STRATEGY_SHADOW_MODE", False)
+    trend_score_threshold: float = _env_float("TREND_SCORE_THRESHOLD", 70.0)
+    breakout_score_threshold: float = _env_float("BREAKOUT_SCORE_THRESHOLD", 70.0)
+    # opposite directions on one symbol: skip = no signal (default) | score_margin = the higher score wins
+    # only when it leads by conflict_min_margin points. Same direction: highest score, others recorded.
+    conflict_policy: str = _env("STRATEGY_CONFLICT_POLICY", "skip") or "skip"
+    conflict_min_margin: float = _env_float("STRATEGY_CONFLICT_MIN_MARGIN", 15.0)
+    # --- Trend Pullback (H1 trend, M15 pullback, M5 trigger)
+    tp_h1_ema_fast: int = _env_int("TP_H1_EMA_FAST", 50)
+    tp_h1_ema_slow: int = _env_int("TP_H1_EMA_SLOW", 200)
+    tp_m15_ema_fast: int = _env_int("TP_M15_EMA_FAST", 20)
+    tp_m15_ema_slow: int = _env_int("TP_M15_EMA_SLOW", 50)
+    tp_m5_ema: int = _env_int("TP_M5_EMA", 20)
+    tp_h1_adx_min: float = _env_float("TP_H1_ADX_MIN", 18.0)          # below = sideways, no trend trade
+    tp_h1_slope_min: float = _env_float("TP_H1_SLOPE_MIN", 0.05)      # H1 fast-EMA slope (ATR per 5 bars)
+    tp_pullback_bars: int = _env_int("TP_PULLBACK_BARS", 6)           # M15 bars in which the pullback happened
+    tp_touch_tol_atr: float = _env_float("TP_TOUCH_TOL_ATR", 0.25)    # how close to the M15 fast EMA counts
+    tp_invalid_tol_atr: float = _env_float("TP_INVALID_TOL_ATR", 0.5)  # M15 close beyond slow EMA = invalid
+    tp_trigger_bars: int = _env_int("TP_TRIGGER_BARS", 2)             # M5 trigger within the last N bars
+    tp_max_extension_atr: float = _env_float("TP_MAX_EXTENSION_ATR", 1.0)  # entry vs M15 fast EMA
+    # --- Breakout + Retest (levels on M15, retest/confirmation on M5)
+    br_min_strength_atr: float = _env_float("BR_MIN_BREAKOUT_STRENGTH_ATR", 0.25)  # close beyond level
+    br_min_body: float = _env_float("BR_MIN_BODY", 0.5)               # breakout candle body / range
+    br_retest_tol_atr: float = _env_float("BR_RETEST_TOLERANCE_ATR", 0.20)
+    br_max_retest_bars: int = _env_int("BR_MAX_RETEST_BARS", 24)      # M5 bars after the breakout close
+    br_confirm_bars: int = _env_int("BR_CONFIRM_BARS", 3)             # M5 bars from retest to confirmation
+    br_max_extension_atr: float = _env_float("BR_MAX_EXTENSION_ATR", 0.6)  # entry vs broken level
+    br_consol_bars: int = _env_int("BR_CONSOLIDATION_BARS", 24)       # M15 bars of a consolidation range
+    br_consol_max_atr: float = _env_float("BR_CONSOLIDATION_MAX_ATR", 2.5)
+    br_min_atr_pct: float = _env_float("BR_MIN_ATR_PERCENTILE", 0.10)  # too-quiet markets: no breakouts
+    br_htf_filter: str = _env("BR_HTF_FILTER", "not_against") or "not_against"   # not_against | off
+
+
+@dataclass
 class RuntimeConfig:
     scan_interval_s: int = _env_int("SCAN_INTERVAL_S", 20)
     tracker_interval_s: int = _env_int("TRACKER_INTERVAL_S", 15)
@@ -375,6 +419,7 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    strategies: StrategyConfig = field(default_factory=StrategyConfig)
     database_url: str = _env("DATABASE_URL", f"sqlite:///{BASE_DIR / 'data' / 'bot.db'}") or ""
     log_dir: str = _env("LOG_DIR", str(BASE_DIR / "logs")) or ""
     log_level: str = _env("LOG_LEVEL", "INFO") or "INFO"
@@ -410,6 +455,14 @@ class Config:
         s = self.scoring
         if not (0 < s.min_score <= 100):
             problems.append("MIN_SIGNAL_SCORE must be in (0, 100]")
+        st = self.strategies
+        if st.conflict_policy not in ("skip", "score_margin"):
+            problems.append("STRATEGY_CONFLICT_POLICY must be skip or score_margin")
+        if st.br_htf_filter not in ("not_against", "off"):
+            problems.append("BR_HTF_FILTER must be not_against or off")
+        for nm in ("trend_score_threshold", "breakout_score_threshold"):
+            if not (0 < getattr(st, nm) <= 100):
+                problems.append(f"{nm.upper()} must be in (0, 100]")
         from core.trading_hours import normalise
         for sym, inst in self.instruments.items():
             try:

@@ -151,11 +151,14 @@ def test_live_loop_end_to_end(cfg, tmp_path):
         t += timedelta(minutes=5)
     with bot.db.session() as s:
         from database.models import NotificationLog, SignalRecord
-        sigs = s.query(SignalRecord).all()
+        sigs = s.query(SignalRecord).filter(SignalRecord.source == "live").all()
+        shadow = s.query(SignalRecord).filter(SignalRecord.source == "shadow").all()
         keys = [n.key for n in s.query(NotificationLog).all()]
     assert len(keys) == len(set(keys))
     for r in sigs:
         assert keys.count(f"signal:{r.id}") == 1
+    for r in shadow:                         # shadow forward-test signals are never sent (nor their events)
+        assert not any(k == f"signal:{r.id}" or k.startswith(f"event:{r.id}:") for k in keys)
     report = bot.build_daily_report(t)
     assert "DAILY PERFORMANCE REPORT" in report
     assert sigs, "the replay is expected to produce at least one signal"

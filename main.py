@@ -239,6 +239,33 @@ def cmd_sessions(cfg, args):
     return 0
 
 
+def cmd_strategies_report(cfg, args):
+    """Backtest SMC/ICT, Trend Pullback, Breakout Retest alone and combined on real M5 history (read-only).
+    Never connects to MT5 or Telegram and never writes bot.db."""
+    from backtesting.strategy_report import run_report, write_report
+    history = args.history_dir or cfg.csv_data_dir
+    symbols = [s.strip().upper() for s in args.symbols.split(",")] if args.symbols else cfg.active_symbols
+    rep = run_report(cfg, history, symbols, days=args.days, test_fraction=args.test_fraction,
+                     warmup_days=args.warmup_days, calendar_path=args.calendar, jobs=args.jobs,
+                     server_offset=args.server_offset)
+    if "error" in rep:
+        print(f"{rep['error']}: expected <SYMBOL>_M5.csv files in {history}")
+        for s, d in rep["data"].items():
+            print(f"  {s}: {d.get('status')} ({d.get('file')})")
+        return 1
+    out = Path(args.out) if args.out else BASE_DIR / "logs" / "reports" / "strategies" / \
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = write_report(rep, out)
+    print(f"BACKTEST report (historical data, not shadow, not live): {path}")
+    for scen, per in rep["scenarios"].items():
+        m = per["test"]["overall"]
+        wr = "n/a" if m["win_rate"] is None else f"{100 * m['win_rate']:.1f}%"
+        pf = "n/a" if m["profit_factor"] is None else f"{m['profit_factor']:.2f}"
+        print(f"  TEST {scen:<16} signals {m['signals']:>4}  win rate {wr:>6}  PF {pf:>5}  net {m['net_r']:+.2f}R  "
+              f"max DD {m['max_drawdown_r']:.2f}R  per week {m['per_week']}")
+    return 0
+
+
 def cmd_download(cfg, args):
     from core.orchestrator import build_provider
     from core.market_data import MarketDataService
@@ -439,6 +466,17 @@ def main(argv=None) -> int:
     p = sub.add_parser("sessions", help="measure trading hours per weekday from MT5 bar history (read-only)")
     p.add_argument("--symbol")
     p.add_argument("--days", type=int, default=60)
+    p = sub.add_parser("strategies-report",
+                       help="backtest the three strategies alone and combined on M5 history (read-only)")
+    p.add_argument("--history-dir", help="folder with <SYMBOL>_M5.csv (default: CSV_DATA_DIR)")
+    p.add_argument("--symbols", help="comma-separated (default: all configured symbols)")
+    p.add_argument("--days", type=int, default=365, help="use the last N days of each file")
+    p.add_argument("--warmup-days", type=int, default=60, help="history needed before the first evaluation")
+    p.add_argument("--test-fraction", type=float, default=0.3, help="last part of the period = out-of-sample TEST")
+    p.add_argument("--calendar", help="historical calendar CSV (time_utc,currency,impact,title) for the news filter")
+    p.add_argument("--server-offset", type=float, default=0.0, help="hours to subtract (0 for `download` files)")
+    p.add_argument("--jobs", type=int, default=1, help="parallel processes (one instrument each)")
+    p.add_argument("--out", help="new report folder (default logs/reports/strategies/<UTC>)")
     p = sub.add_parser("download")
     p.add_argument("--symbol", required=True)
     p.add_argument("--days", type=int, default=365)
@@ -485,7 +523,7 @@ def main(argv=None) -> int:
     cfg = load_config()
     setup_logging(cfg)
     handler = {
-        "run": cmd_run, "diagnose": cmd_diagnose, "check": cmd_check, "sessions": cmd_sessions, "scan": cmd_scan, "download": cmd_download,
+        "run": cmd_run, "diagnose": cmd_diagnose, "check": cmd_check, "sessions": cmd_sessions, "strategies-report": cmd_strategies_report, "scan": cmd_scan, "download": cmd_download,
         "backtest": cmd_backtest, "walkforward": cmd_walkforward, "report": cmd_report,
         "review": cmd_review, "recommendations": cmd_recommendations, "test-telegram": cmd_test_telegram,
         "backup": cmd_backup, "restore": cmd_restore,
